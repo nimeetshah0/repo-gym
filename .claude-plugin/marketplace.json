@@ -1,0 +1,15 @@
+{
+  "name": "repo-gym",
+  "owner": {
+    "name": "Nimeet Shah"
+  },
+  "plugins": [
+    {
+      "name": "repo-gym",
+      "source": "./",
+      "description": "Mine your repo's PR history, review comments, and test suite into a verified Claude Code harness with automated A/B PR-replay benchmarking.",
+      "version": "0.1.0",
+      "category": "development"
+    }
+  ]
+}

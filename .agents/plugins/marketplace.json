@@ -1,0 +1,21 @@
+{
+  "name": "repo-gym",
+  "interface": {
+    "displayName": "Repo Gym"
+  },
+  "plugins": [
+    {
+      "name": "repo-gym",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Development",
+      "description": "Mine your repo's PR history, review comments, and test suite into a verified Claude Code harness with automated A/B PR-replay benchmarking."
+    }
+  ]
+}

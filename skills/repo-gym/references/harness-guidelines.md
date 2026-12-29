@@ -1,0 +1,42 @@
+# Harness Authoring Guidelines
+
+A bloated or generic `CLAUDE.md` **reduces** coding agent accuracy by crowding out task context and distracting the model with facts it can read directly from the repo. Every line in the harness must earn its tokens.
+
+## The 3-Layer Budget
+
+| Layer | Loaded When | Target Budget | Put Here |
+| :--- | :--- | :--- | :--- |
+| `CLAUDE.md` | Every session | ≤ 120 lines (hard cap 150) | Verified test/build/lint commands, 1-paragraph architecture map, repo-wide invariants. |
+| `.claude/rules/*.md` | Only when matching `paths:` | 15–50 lines per file | Subsystem-specific review lessons, co-change contracts, edge-case traps. |
+| `.claude/skills/*/SKILL.md` | Only when triggered | 30–100 lines per skill | Repeatable multi-step workflows (migrations, codegen, adding a new endpoint/plugin). |
+
+## What Earns a Line vs. What Gets Cut
+
+**Include (high signal, non-obvious):**
+- Exact verified command to run *one* test file quickly (plus required env flags or setup).
+- Cross-file co-change invariants surfaced by PR history (e.g., *"Editing `src/schema/` requires regenerating `src/generated/types.ts` via `npm run codegen`."*).
+- Recurring PR review corrections (e.g., *"Never store raw UTC strings in `billing/`; pass integer cents and `datetime` objects."*).
+- Subtle bugs or reverts from training history that are still relevant in current code.
+
+**Cut (low signal, bloat, or stale):**
+- Giant ASCII directory trees (`├──` / `└──`).
+- Standard language advice (*"write clean code"*, *"add error handling"*, *"use meaningful variable names"*).
+- Restating obvious filenames or boilerplate README marketing copy.
+- Rules copied from outdated PRs whose files no longer exist.
+- Anything that references a holdout PR number, commit SHA, or specific test assertion.
+
+## Example `.claude/rules/` File
+
+```markdown
+---
+paths:
+  - "src/billing/**"
+  - "tests/billing/**"
+---
+
+# Billing Rules
+
+- Represent all monetary amounts as integer minor units (cents), never floats.
+- Any change to pricing tiers in `src/billing/plans.ts` must also update the webhook mapping in `src/billing/webhooks.ts`.
+- Run `npx vitest run tests/billing/` after edits; the full suite is slow due to Docker fixtures.
+```

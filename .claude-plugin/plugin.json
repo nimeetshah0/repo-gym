@@ -1,0 +1,21 @@
+{
+  "name": "repo-gym",
+  "version": "0.1.0",
+  "description": "Mine your repo's PR history, review comments, and test suite into a verified Claude Code harness with automated A/B PR-replay benchmarking.",
+  "author": {
+    "name": "Nimeet Shah",
+    "url": "https://github.com/nimeetshah0"
+  },
+  "homepage": "https://github.com/nimeetshah0/repo-gym",
+  "repository": "https://github.com/nimeetshah0/repo-gym",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "harness",
+    "claudemd",
+    "eval",
+    "pr-replay",
+    "onboarding",
+    "benchmark"
+  ]
+}

@@ -1,0 +1,18 @@
+{
+  "name": "repo-gym",
+  "displayName": "Repo Gym",
+  "version": "0.1.0",
+  "description": "Mine your repo's PR history, review comments, and test suite into a verified Claude Code harness with automated A/B PR-replay benchmarking.",
+  "author": {
+    "name": "Nimeet Shah",
+    "url": "https://github.com/nimeetshah0"
+  },
+  "homepage": "https://github.com/nimeetshah0/repo-gym",
+  "repository": "https://github.com/nimeetshah0/repo-gym",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run /repo-gym to mine this repo's PR history into a verified CLAUDE.md and path-scoped rules",
+    "Benchmark our current CLAUDE.md against baseline on held-out historical PRs using repo-gym eval",
+    "Diagnose which rules caused a regression in the latest repo-gym PR-replay run"
+  ]
+}
