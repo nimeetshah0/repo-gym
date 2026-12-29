@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.1.0", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.2.0", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -539,6 +539,208 @@ else:
             self.assertEqual(rc, 0)
             self.assertEqual((repo / "CLAUDE.md").read_text(encoding="utf-8"), "# Old Harness\n")
             self.assertFalse((repo / ".claude" / "rules").exists())
+
+
+class TestLearningsIngestion(unittest.TestCase):
+    def test_parse_structured_and_freeform_learning_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ldir = pathlib.Path(tmp) / "learnings"
+            ldir.mkdir()
+
+            structured = ldir / "retry-default.md"
+            structured.write_text(
+                "---\n"
+                "created: 2026-06-15\n"
+                "source: pr-review\n"
+                "tags: [review-learning, my_service, retry, cross-repo]\n"
+                "source_pr: https://github.com/example-org/my-service/pull/123\n"
+                "---\n\n"
+                "## What\n"
+                "Unknown errors should default to retry instead of terminal failure.\n\n"
+                "## What to do instead\n"
+                "Whitelist permanent errors and retry everything else.\n\n"
+                "## Evidence\n"
+                "Seen at `src/workers/importer.py:42` and `lib/jobs/runner.ex:18`.\n",
+                encoding="utf-8",
+            )
+
+            freeform = ldir / "my-service-opt-in-refetch.md"
+            freeform.write_text(
+                "---\n"
+                "created: 2026-06-20\n"
+                "source: auto\n"
+                "tags: [review-learning, my-service, react]\n"
+                "source_pr: https://github.com/example-org/my-service/pull/124\n"
+                "---\n\n"
+                "# Opt-in refetch\n\n"
+                "Pass an explicit option instead of triggering refetch unconditionally on every save.\n",
+                encoding="utf-8",
+            )
+
+            index_file = ldir / "INDEX.md"
+            index_file.write_text("# Index\n- retry-default\n", encoding="utf-8")
+
+            self.assertIsNone(repo_gym.parse_learning_file(index_file))
+
+            p1 = repo_gym.parse_learning_file(structured)
+            self.assertIsNotNone(p1)
+            assert p1 is not None
+            self.assertEqual(p1["created_date"], "2026-06-15")
+            self.assertEqual(p1["source_pr_repo"], "my-service")
+            self.assertEqual(p1["source_pr_number"], 123)
+            self.assertTrue(p1["is_cross_repo"])
+            self.assertIn("Unknown errors", p1["what"])
+            self.assertIn("Whitelist permanent errors", p1["action"])
+            self.assertEqual(p1["path_hints"], ["src/workers/importer.py", "lib/jobs/runner.ex"])
+
+            p2 = repo_gym.parse_learning_file(freeform)
+            self.assertIsNotNone(p2)
+            assert p2 is not None
+            self.assertIn("explicit option", p2["what"])
+            self.assertEqual(p2["action"], "")
+
+    def test_mine_learnings_filters_and_chronological_firewall(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ldir = pathlib.Path(tmp) / "learnings"
+            ldir.mkdir()
+
+            def write_l(name: str, body: str) -> None:
+                (ldir / name).write_text(body, encoding="utf-8")
+
+            # Kept: pre-cutoff target repo (underscore tag matches hyphen repo name)
+            write_l(
+                "keep-concurrency.md",
+                "---\ncreated: 2026-01-10\ntags: [review-learning, my_service, concurrency, cross-repo]\n"
+                "source_pr: https://github.com/example-org/my-service/pull/10\n---\n\n"
+                "## What\nLock both tables before committing.\n\n## What to do instead\nExtend the shared lock.\n",
+            )
+            # Excluded: other repo
+            write_l(
+                "other-repo.md",
+                "---\ncreated: 2026-01-10\ntags: [review-learning, other-service, concurrency]\n"
+                "source_pr: https://github.com/example-org/other-service/pull/11\n---\n\n## What\nOther.\n",
+            )
+            # Excluded: reviewer-meta
+            write_l(
+                "meta-scoring.md",
+                "---\ncreated: 2026-01-10\ntags: [review-learning, my-service, meta-review, false-positive]\n"
+                "source_pr: https://github.com/example-org/my-service/pull/12\n---\n\n## What\nBot scoring rule.\n",
+            )
+            # Excluded: holdout PR number even though date is older
+            write_l(
+                "holdout-pr.md",
+                "---\ncreated: 2026-01-10\ntags: [review-learning, my-service, validation]\n"
+                "source_pr: https://github.com/example-org/my-service/pull/99\n---\n\n## What\nHoldout leak.\n",
+            )
+            # Excluded: same calendar day as cutoff
+            write_l(
+                "same-day-cutoff.md",
+                "---\ncreated: 2026-02-01\ntags: [review-learning, my-service, validation]\n"
+                "source_pr: https://github.com/example-org/my-service/pull/20\n---\n\n## What\nSame day.\n",
+            )
+            # Excluded: undated
+            write_l(
+                "undated-entry.md",
+                "---\ntags: [review-learning, my-service, validation]\n---\n\n## What\nNo date.\n",
+            )
+
+            cutoff_ts = repo_gym.parse_iso_timestamp("2026-02-01T15:00:00Z")
+            res = repo_gym.mine_learnings_dir(
+                learnings_dir=ldir,
+                target_repos=["my-service"],
+                cutoff_ts=cutoff_ts,
+                holdout_pr_numbers={99},
+                include_meta=False,
+                allow_undated=False,
+                max_learnings=10,
+            )
+            st = res["stats"]
+            self.assertEqual(st["total_scanned"], 6)
+            self.assertEqual(st["kept_count"], 1)
+            self.assertEqual(st["excluded_other_repo"], 1)
+            self.assertEqual(st["excluded_meta"], 1)
+            self.assertEqual(st["excluded_holdout_pr"], 1)
+            self.assertEqual(st["excluded_post_cutoff"], 1)
+            self.assertEqual(st["excluded_undated"], 1)
+            self.assertEqual([e["slug"] for e in res["kept"]], ["keep-concurrency"])
+
+            # Opt-in flags allow meta and undated entries while still enforcing holdout firewall
+            res_opt = repo_gym.mine_learnings_dir(
+                learnings_dir=ldir,
+                target_repos=["my-service"],
+                cutoff_ts=cutoff_ts,
+                holdout_pr_numbers={99},
+                include_meta=True,
+                allow_undated=True,
+                max_learnings=10,
+            )
+            self.assertEqual(
+                {e["slug"] for e in res_opt["kept"]},
+                {"keep-concurrency", "meta-scoring", "undated-entry"},
+            )
+
+    def test_cmd_mine_with_learnings_dir_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            repo = base / "my-service"
+            ldir = base / "learnings"
+            state_dir = base / "state"
+            (repo / "src").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            ldir.mkdir()
+
+            _git(repo, "init", "-b", "main")
+            (repo / "src" / "app.py").write_text("def f(x):\n    return x\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import f\nclass T(unittest.TestCase):\n    def test_f(self): self.assertEqual(f(1), 1)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "Init app", "2026-01-01T10:00:00Z")
+
+            (repo / "src" / "app.py").write_text("def f(x):\n    return x + 1\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import f\nclass T(unittest.TestCase):\n    def test_f(self): self.assertEqual(f(1), 2)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "Increment return value in app (#50)", "2026-02-10T10:00:00Z")
+
+            (ldir / "keep-me.md").write_text(
+                "---\ncreated: 2026-01-15\ntags: [review-learning, my-service, idempotency, cross-repo]\n"
+                "source_pr: https://github.com/example-org/my-service/pull/12\n---\n\n"
+                "## What\nKeep writes idempotent.\n\n## What to do instead\nUse an idempotency key.\n\n"
+                "## Evidence\nAt `src/app.py:1`.\n",
+                encoding="utf-8",
+            )
+            (ldir / "drop-post-cutoff.md").write_text(
+                "---\ncreated: 2026-02-10\ntags: [review-learning, my-service, validation]\n"
+                "source_pr: https://github.com/example-org/my-service/pull/51\n---\n\n## What\nFuture leak.\n",
+                encoding="utf-8",
+            )
+            (ldir / "drop-meta.md").write_text(
+                "---\ncreated: 2026-01-15\ntags: [review-learning, my-service, bot-verdicts]\n---\n\n## What\nMeta.\n",
+                encoding="utf-8",
+            )
+
+            rc = repo_gym.main([
+                "mine", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--source", "git", "--holdout-count", "1",
+                "--learnings-dir", str(ldir), "--learnings-repo", "my-service",
+                "--json",
+            ])
+            self.assertEqual(rc, 0)
+
+            digest = (state_dir / "train_digest.md").read_text(encoding="utf-8")
+            self.assertIn("## 5. Distilled Review-Bot Learnings", digest)
+            self.assertIn("keep-me", digest)
+            self.assertIn("`[cross-repo]`", digest)
+            self.assertIn("`src/app.py`", digest)
+            self.assertNotIn("drop-post-cutoff", digest)
+            self.assertNotIn("drop-meta", digest)
+
+            fidx = (state_dir / "filtered_learnings_index.md").read_text(encoding="utf-8")
+            self.assertIn("keep-me", fidx)
+            self.assertNotIn("drop-post-cutoff", fidx)
+            self.assertNotIn("drop-meta", fidx)
 
 
 if __name__ == "__main__":

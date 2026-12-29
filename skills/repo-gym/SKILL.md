@@ -14,7 +14,7 @@ Teach Claude Code how to work in this repository—and **prove with an A/B PR-re
 
 **Running the CLI:** Use `repo-gym` if on `PATH`, otherwise `scripts/repo-gym` inside this skill's directory (or `<plugin-root>/bin/repo-gym`).
 
-> **Holdout Firewall (Mandatory):** Never read, grep, or inspect `<state_dir>/holdout/`, `<state_dir>/holdout.json`, or any holdout PR diff/commit during harness authoring. Only read `<state_dir>/train_digest.md` and the live repository.
+> **Holdout Firewall (Mandatory):** Never read, grep, or inspect `<state_dir>/holdout/`, `<state_dir>/holdout.json`, or any holdout PR diff/commit during harness authoring. Only read `<state_dir>/train_digest.md`, `<state_dir>/filtered_learnings_index.md` (if generated), and the live repository. When `--learnings-dir` is used, NEVER read raw files directly from `--learnings-dir` or its unfiltered `INDEX.md`—only read specific files listed in `filtered_learnings_index.md`.
 
 ---
 
@@ -31,12 +31,14 @@ Teach Claude Code how to work in this repository—and **prove with an A/B PR-re
 Run:
 
 ```bash
-repo-gym mine --repo . --source auto --limit 80 --holdout-count 5 --markdown
+repo-gym mine --repo . --source auto --limit 80 --holdout-count 5 [--learnings-dir /path/to/learnings] [--learnings-repo <name>] --markdown
 ```
 
 This pulls merged GitHub PRs (including inline review comments via `gh`) with graceful fallback to `git log --first-parent`, selects the **newest 5 eligible PRs** (touching ≥ 1 prod file and ≥ 1 test file) as a sealed holdout set, and writes `<state_dir>/train_digest.md` from **strictly older** items only.
 
-Read `<state_dir>/train_digest.md` (and inspect referenced files in the live repo as needed to verify facts are still current). **Do NOT open `holdout.json` or `holdout/*.test.patch`.**
+If you have an external code-review bot learnings directory, pass `--learnings-dir <path>`: `repo-gym mine` filters it to the target repo, strips reviewer-meta entries (`false-positive`, `meta-review`, `bot-verdicts`, etc.), enforces the chronological holdout cutoff (`created:` strictly older than cutoff date and excludes holdout `source_pr` numbers), clusters recurring bug themes, adds Section 5 to `train_digest.md`, and writes `<state_dir>/filtered_learnings_index.md`.
+
+Read `<state_dir>/train_digest.md` (and inspect referenced files in the live repo as needed to verify facts are still current). **Do NOT open `holdout.json`, `holdout/*.test.patch`, or the raw `--learnings-dir` / its `INDEX.md`.**
 
 ---
 
@@ -50,6 +52,7 @@ Follow [harness-guidelines.md](references/harness-guidelines.md) strictly—bloa
    - Repo-wide invariants & recurring non-obvious traps from PR reviews/reverts.
 2. **`.claude/rules/*.md`** (loaded only on matching paths via `paths:` frontmatter):
    - Subsystem-specific gotchas, review feedback, and cross-file co-change invariants.
+   - When `--learnings-dir` was provided, compress recurring bug clusters and `[cross-repo]` contracts from Section 5 of `train_digest.md` into crisp, actionable rules scoped using their extracted `paths:` hints.
    - Every glob in `paths:` must match ≥ 1 tracked file in the repo.
 3. **`.claude/skills/<workflow>/SKILL.md`** (optional — only when a repeatable multi-step workflow appears ≥ 2 times in training history, e.g., migrations or codegen).
 

@@ -40,3 +40,11 @@ paths:
 - Any change to pricing tiers in `src/billing/plans.ts` must also update the webhook mapping in `src/billing/webhooks.ts`.
 - Run `npx vitest run tests/billing/` after edits; the full suite is slow due to Docker fixtures.
 ```
+
+## Distilling External Review-Bot Learnings (`--learnings-dir`)
+
+When `repo-gym mine --learnings-dir <path>` is used, Section 5 of `train_digest.md` gives you pre-filtered, pre-cutoff learnings grouped by recurring topic cluster:
+- **Compress clusters into invariants:** Turn 5 similar incidents into 1 short, durable rule—never copy entire incident post-mortems into `.claude/rules/`.
+- **Preserve `[cross-repo]` contracts:** Single-repo git history cannot see upstream/downstream schema or nullability assumptions; these are often the highest-value rules.
+- **Scope with real paths:** Use the extracted `paths:` hints to place each invariant under a matching `paths:` glob instead of `CLAUDE.md`.
+- **Keep reviewer-meta out:** Do not add instructions about scoring reviews, false positives, or bot workflow mechanics.

@@ -21,7 +21,95 @@ import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
+
+REVIEWER_META_TAGS = frozenset({
+    "false-positive",
+    "false-positive-avoidance",
+    "near-miss-false-positive",
+    "false-block",
+    "false-alarm",
+    "false-refutation",
+    "missed-refutation",
+    "refuted",
+    "bot-false-positive",
+    "meta-review",
+    "cr-10",
+    "full-rereview",
+    "bot-verdicts",
+    "bot-adjudication",
+    "codex-adjudication",
+    "codex-verdict",
+    "approval-gate",
+    "approve-gate",
+    "finding-gate",
+    "review-process",
+    "review-method",
+    "severity-calibration",
+    "calibration",
+    "verification-method",
+    "verification-technique",
+    "tooling-trap",
+    "loop-mechanics",
+    "self-wake",
+    "monitor",
+    "coordinator",
+    "author-correction",
+    "accepted-author-correction",
+    "validated-correction",
+    "prose-rebuttal",
+    "bot-refutation",
+})
+
+GENERIC_LEARNING_TAGS = frozenset({
+    "review-learning",
+    "missed-by-me",
+    "missed-by-bots",
+    "bot-blind",
+    "bot-lead",
+    "follow-up-review",
+    "follow-up",
+    "new-head",
+    "new-pr",
+    "post-merge",
+    "pre-existing",
+    "near-miss",
+    "python",
+    "typescript",
+    "javascript",
+    "elixir",
+    "go",
+    "rust",
+    "ruby",
+    "java",
+    "react",
+    "auto",
+    "pr-review",
+    "self-implementation",
+})
+
+HIGH_SIGNAL_TAGS = frozenset({
+    "data-loss",
+    "security",
+    "authz",
+    "authorization",
+    "concurrency",
+    "silent-failure",
+    "cross-repo",
+    "missed-by-me",
+    "bot-blind",
+    "locking",
+    "idempotency",
+    "retry",
+    "external-service-contract",
+    "external-contract",
+})
+
+SOURCE_PR_RE = re.compile(r"/([^/]+)/(?:pull|-/merge_requests)/(\d+)\b", re.IGNORECASE)
+MD_SECTION_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
+PATH_TOKEN_RE = re.compile(
+    r"`((?:src|lib|app|pkg|internal|cmd|services|packages|modules|components|routes|models|workers|tests|test|spec)/[A-Za-z0-9_./\[\]-]+\.[A-Za-z0-9]+)(?::\d+(?:-\d+)?)?`"
+)
 
 BOT_AUTHORS = {
     "dependabot",
@@ -1075,12 +1163,335 @@ def _mine_git_commits(repo: pathlib.Path, limit: int) -> List[Dict[str, Any]]:
     return items
 
 
+# ---------------------------------------------------------------------------
+# Review-Bot Learnings Ingestion, Filtering & Clustering
+# ---------------------------------------------------------------------------
+
+def normalize_repo_token(name: str) -> str:
+    """Normalize a repo name or tag so snake_case and kebab-case match."""
+    return re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+
+
+def _parse_learning_date(raw_value: Any) -> Tuple[Optional[str], Optional[float]]:
+    if raw_value is None:
+        return None, None
+    text = str(raw_value).strip().strip("'\"")
+    if not text:
+        return None, None
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})$", text)
+    if m:
+        date_str = m.group(1)
+        try:
+            parsed = dt.datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+            return date_str, parsed.timestamp()
+        except ValueError:
+            return None, None
+    epoch = parse_iso_timestamp(text)
+    if epoch > 0:
+        date_str = dt.datetime.fromtimestamp(epoch, tz=dt.timezone.utc).date().isoformat()
+        return date_str, epoch
+    return None, None
+
+
+def _compact_prose(text: str, max_chars: int = 240) -> str:
+    cleaned = " ".join((text or "").replace("\r", " ").split())
+    if len(cleaned) <= max_chars:
+        return cleaned
+    return cleaned[: max_chars - 3].rstrip() + "..."
+
+
+def _extract_markdown_sections(body: str) -> Dict[str, str]:
+    matches = list(MD_SECTION_RE.finditer(body))
+    if not matches:
+        return {}
+    sections: Dict[str, str] = {}
+    for idx, match in enumerate(matches):
+        heading = match.group(1).strip().lower()
+        start = match.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(body)
+        sections[heading] = body[start:end].strip()
+    return sections
+
+
+def _extract_path_hints(text: str, limit: int = 6) -> List[str]:
+    seen: List[str] = []
+    for match in PATH_TOKEN_RE.finditer(text or ""):
+        p = match.group(1).strip()
+        if p not in seen:
+            seen.append(p)
+        if len(seen) >= limit:
+            break
+    return seen
+
+
+def parse_learning_file(path: pathlib.Path) -> Optional[Dict[str, Any]]:
+    """Parse a structured or freeform review-learning markdown file."""
+    if path.name.lower() in {"index.md", "readme.md"}:
+        return None
+    try:
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    fm, body, err = parse_simple_frontmatter(raw_text)
+    if err or fm is None:
+        fm = {}
+        body = raw_text
+
+    raw_tags = fm.get("tags")
+    if isinstance(raw_tags, str):
+        tags = [t.strip() for t in raw_tags.split(",") if t.strip()]
+    elif isinstance(raw_tags, list):
+        tags = [str(t).strip() for t in raw_tags if str(t).strip()]
+    else:
+        tags = []
+
+    norm_tags = [normalize_repo_token(t) for t in tags if normalize_repo_token(t)]
+    created_date, created_epoch = _parse_learning_date(fm.get("created"))
+
+    source_pr = str(fm.get("source_pr") or "").strip()
+    source_pr_repo = ""
+    source_pr_number: Optional[int] = None
+    pr_match = SOURCE_PR_RE.search(source_pr)
+    if pr_match:
+        source_pr_repo = normalize_repo_token(pr_match.group(1))
+        source_pr_number = int(pr_match.group(2))
+
+    sections = _extract_markdown_sections(body)
+    what_text = sections.get("what", "")
+    action_text = sections.get("what to do instead", "") or sections.get("fix", "")
+    evidence_text = sections.get("evidence", "")
+
+    if not what_text:
+        # Fallback for freeform / single-paragraph learnings
+        paragraphs: List[str] = []
+        for block in re.split(r"\n\s*\n", body.strip()):
+            stripped = block.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            paragraphs.append(stripped)
+            if len(paragraphs) >= 2:
+                break
+        what_text = " ".join(paragraphs)
+
+    path_hints = _extract_path_hints(evidence_text + "\n" + body, limit=6)
+
+    signal_score = sum(1 for t in norm_tags if t in HIGH_SIGNAL_TAGS)
+    if action_text:
+        signal_score += 1
+    if path_hints:
+        signal_score += 1
+
+    return {
+        "slug": path.stem,
+        "path": str(path),
+        "created_date": created_date,
+        "created_epoch": created_epoch,
+        "source": str(fm.get("source") or "").strip(),
+        "tags": tags,
+        "norm_tags": norm_tags,
+        "source_pr": source_pr,
+        "source_pr_repo": source_pr_repo,
+        "source_pr_number": source_pr_number,
+        "what": _compact_prose(what_text, max_chars=240),
+        "action": _compact_prose(action_text, max_chars=200),
+        "path_hints": path_hints,
+        "is_cross_repo": "cross-repo" in norm_tags,
+        "signal_score": signal_score,
+    }
+
+
+def _select_primary_topic(norm_tags: Sequence[str], target_norm_repos: Set[str]) -> str:
+    for tag in norm_tags:
+        if tag in GENERIC_LEARNING_TAGS or tag in target_norm_repos:
+            continue
+        return tag
+    return "general"
+
+
+def mine_learnings_dir(
+    learnings_dir: pathlib.Path,
+    target_repos: Sequence[str],
+    cutoff_ts: float = 0.0,
+    holdout_pr_numbers: Optional[Set[int]] = None,
+    include_meta: bool = False,
+    allow_undated: bool = False,
+    max_learnings: int = 60,
+) -> Dict[str, Any]:
+    """Filter, firewall, cluster, and rank review-bot learnings for a target repo."""
+    if not learnings_dir.is_dir():
+        raise RepoGymError(f"Learnings directory not found: {learnings_dir}", code="LEARNINGS_DIR_NOT_FOUND")
+
+    match_all = not target_repos or any(str(r).strip() == "*" for r in target_repos)
+    target_norm_repos = {
+        normalize_repo_token(r)
+        for r in target_repos
+        if str(r).strip() and str(r).strip() != "*" and normalize_repo_token(r)
+    }
+    holdout_prs = set(holdout_pr_numbers or set())
+    cutoff_date = (
+        dt.datetime.fromtimestamp(cutoff_ts, tz=dt.timezone.utc).date()
+        if cutoff_ts > 0
+        else None
+    )
+
+    stats = {
+        "total_scanned": 0,
+        "kept_count": 0,
+        "selected_count": 0,
+        "excluded_other_repo": 0,
+        "excluded_meta": 0,
+        "excluded_holdout_pr": 0,
+        "excluded_post_cutoff": 0,
+        "excluded_undated": 0,
+    }
+
+    kept: List[Dict[str, Any]] = []
+    for md_path in sorted(learnings_dir.rglob("*.md")):
+        entry = parse_learning_file(md_path)
+        if entry is None:
+            continue
+        stats["total_scanned"] += 1
+
+        norm_tags_set = set(entry["norm_tags"])
+        norm_slug = normalize_repo_token(entry["slug"])
+
+        # 1. Repo scoping
+        if not match_all:
+            repo_matched = (
+                bool(norm_tags_set & target_norm_repos)
+                or (entry["source_pr_repo"] in target_norm_repos)
+                or any(norm_slug.startswith(r + "-") for r in target_norm_repos)
+            )
+            if not repo_matched:
+                stats["excluded_other_repo"] += 1
+                continue
+
+        # 2. Reviewer-meta filter
+        if not include_meta and (norm_tags_set & REVIEWER_META_TAGS):
+            stats["excluded_meta"] += 1
+            continue
+
+        # 3. Holdout PR-number firewall
+        pr_num = entry["source_pr_number"]
+        pr_repo = entry["source_pr_repo"]
+        if pr_num is not None and pr_num in holdout_prs:
+            if match_all or not pr_repo or pr_repo in target_norm_repos:
+                stats["excluded_holdout_pr"] += 1
+                continue
+
+        # 4. Chronological firewall (strictly older calendar date than cutoff)
+        if cutoff_date is not None:
+            c_date_str = entry["created_date"]
+            if not c_date_str:
+                if not allow_undated:
+                    stats["excluded_undated"] += 1
+                    continue
+            else:
+                try:
+                    c_date = dt.date.fromisoformat(c_date_str)
+                except ValueError:
+                    if not allow_undated:
+                        stats["excluded_undated"] += 1
+                        continue
+                    c_date = None
+                if c_date is not None and c_date >= cutoff_date:
+                    stats["excluded_post_cutoff"] += 1
+                    continue
+
+        entry["primary_topic"] = _select_primary_topic(entry["norm_tags"], target_norm_repos)
+        kept.append(entry)
+
+    # Sort all kept newest-first, then by signal score
+    kept.sort(
+        key=lambda e: (
+            -(e["created_epoch"] if e["created_epoch"] is not None else -1.0),
+            -int(e["signal_score"]),
+            e["slug"],
+        )
+    )
+    stats["kept_count"] = len(kept)
+
+    # Cluster by primary topic
+    clusters: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for entry in kept:
+        clusters[entry["primary_topic"]].append(entry)
+
+    topic_counts: List[Tuple[str, int, int]] = []
+    for topic, entries in clusters.items():
+        cross_count = sum(1 for e in entries if e["is_cross_repo"])
+        topic_counts.append((topic, len(entries), cross_count))
+    topic_counts.sort(key=lambda item: (-item[1], -item[2], item[0]))
+
+    # Round-robin across top clusters so frequent topics get more slots while keeping diversity
+    selected: List[Dict[str, Any]] = []
+    if max_learnings > 0 and clusters:
+        ordered_topics = [t for t, _c, _xr in topic_counts]
+        cursors = {t: 0 for t in ordered_topics}
+        while len(selected) < max_learnings:
+            added_any = False
+            for idx, topic in enumerate(ordered_topics):
+                if len(selected) >= max_learnings:
+                    break
+                quota = 2 if idx < 5 else 1
+                entries = clusters[topic]
+                for _ in range(quota):
+                    if len(selected) >= max_learnings:
+                        break
+                    pos = cursors[topic]
+                    if pos >= len(entries):
+                        break
+                    selected.append(entries[pos])
+                    cursors[topic] = pos + 1
+                    added_any = True
+            if not added_any:
+                break
+
+    stats["selected_count"] = len(selected)
+    return {
+        "learnings_dir": str(learnings_dir),
+        "target_repos": list(target_repos),
+        "cutoff_date": cutoff_date.isoformat() if cutoff_date else None,
+        "stats": stats,
+        "topic_counts": topic_counts,
+        "kept": kept,
+        "selected": selected,
+    }
+
+
+def build_filtered_learnings_index(learnings_result: Dict[str, Any]) -> str:
+    cutoff_label = learnings_result.get("cutoff_date") or "none"
+    stats = learnings_result["stats"]
+    repos_label = ", ".join(learnings_result.get("target_repos") or []) or "*"
+    lines: List[str] = [
+        "# Filtered Review-Bot Learnings Index (Holdout-Safe)",
+        "",
+        f"- **Target repo filter:** `{repos_label}`",
+        f"- **Chronological cutoff:** strictly before `{cutoff_label}`",
+        f"- **Kept:** {stats['kept_count']} / {stats['total_scanned']} scanned "
+        f"(excluded: other_repo={stats['excluded_other_repo']}, meta={stats['excluded_meta']}, "
+        f"holdout_pr={stats['excluded_holdout_pr']}, post_cutoff={stats['excluded_post_cutoff']}, "
+        f"undated={stats['excluded_undated']})",
+        "",
+        "> **Firewall rule:** Only read learning files listed below. Never read raw files directly from the source learnings folder or its unfiltered `INDEX.md`.",
+        "",
+    ]
+    for entry in learnings_result["kept"]:
+        date_label = entry["created_date"] or "undated"
+        tags_str = ", ".join(entry["tags"][:8]) if entry["tags"] else "untagged"
+        paths_str = f" [paths: {', '.join(entry['path_hints'][:3])}]" if entry["path_hints"] else ""
+        lines.append(f"- `{entry['slug']}` ({date_label}) — {tags_str}{paths_str}")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def build_train_digest(
     repo: pathlib.Path,
     train_items: Sequence[Dict[str, Any]],
     holdout_count: int,
     cutoff_ts: float,
     source_used: str,
+    learnings_result: Optional[Dict[str, Any]] = None,
 ) -> str:
     hints = detect_tooling_hints(repo)
     existing_harness = sorted(collect_harness_files(repo).keys())
@@ -1177,6 +1588,52 @@ def build_train_digest(
                 lines.append(f"- `{a}` <-> `{b}` ({count} shared PR(s)/commit(s))")
     else:
         lines.append("- No cross-subsystem co-change clusters detected.")
+
+    if learnings_result is not None:
+        lstats = learnings_result["stats"]
+        lines.extend([
+            "",
+            "## 5. Distilled Review-Bot Learnings (Pre-Cutoff, Filtered)",
+            f"- **Scanned:** {lstats['total_scanned']} | **Kept:** {lstats['kept_count']} | **Included below:** {lstats['selected_count']} "
+            f"(excluded: other_repo={lstats['excluded_other_repo']}, meta={lstats['excluded_meta']}, "
+            f"holdout_pr={lstats['excluded_holdout_pr']}, post_cutoff={lstats['excluded_post_cutoff']}, "
+            f"undated={lstats['excluded_undated']})",
+        ])
+        topic_counts = learnings_result.get("topic_counts") or []
+        if topic_counts:
+            lines.extend([
+                "",
+                "### Top Recurring Bug Themes",
+                "| Topic | Count | Cross-Repo |",
+                "| :--- | :---: | :---: |",
+            ])
+            for topic, count, cross_count in topic_counts[:15]:
+                lines.append(f"| `{topic}` | {count} | {cross_count} |")
+
+        selected = learnings_result.get("selected") or []
+        if selected:
+            lines.extend(["", "### Prioritized Invariants"])
+            by_topic: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+            for entry in selected:
+                by_topic[entry["primary_topic"]].append(entry)
+            for topic, _count, _cross in topic_counts:
+                entries = by_topic.get(topic)
+                if not entries:
+                    continue
+                lines.append(f"\n#### `{topic}` ({len(entries)} shown)")
+                for entry in entries:
+                    badge = " `[cross-repo]`" if entry["is_cross_repo"] else ""
+                    date_label = entry["created_date"] or "undated"
+                    summary_parts: List[str] = []
+                    if entry["what"]:
+                        summary_parts.append(entry["what"])
+                    if entry["action"]:
+                        summary_parts.append(f"**Do instead:** {entry['action']}")
+                    hint_str = f" — paths: {', '.join(f'`{p}`' for p in entry['path_hints'][:3])}" if entry["path_hints"] else ""
+                    detail = " ".join(summary_parts) if summary_parts else "(see filtered index)"
+                    lines.append(f"- `{entry['slug']}` ({date_label}){badge}: {detail}{hint_str}")
+        else:
+            lines.append("- No pre-cutoff coding learnings matched the target repo filter.")
 
     lines.append("")
     return "\n".join(lines)
@@ -1277,11 +1734,42 @@ def cmd_mine(args: argparse.Namespace) -> int:
     }
     write_json(state_dir / "holdout.json", holdout_manifest)
 
-    digest_md = build_train_digest(repo, train_items, len(sealed_tasks), cutoff_ts, source_used)
+    learnings_result: Optional[Dict[str, Any]] = None
+    filtered_index_path: Optional[pathlib.Path] = None
+    if getattr(args, "learnings_dir", None):
+        learnings_path = pathlib.Path(args.learnings_dir).expanduser().resolve()
+        if getattr(args, "learnings_repo", None):
+            target_repos = [r.strip() for r in str(args.learnings_repo).split(",") if r.strip()]
+        else:
+            gh_info = parse_github_repo(git_remote_url(repo))
+            target_repos = [gh_info[1]] if gh_info else [repo.name]
+        holdout_pr_numbers = {
+            int(t["pr_number"]) for t in sealed_tasks if t.get("pr_number") is not None
+        }
+        learnings_result = mine_learnings_dir(
+            learnings_dir=learnings_path,
+            target_repos=target_repos,
+            cutoff_ts=cutoff_ts,
+            holdout_pr_numbers=holdout_pr_numbers,
+            include_meta=bool(getattr(args, "include_meta_learnings", False)),
+            allow_undated=bool(getattr(args, "allow_undated_learnings", False)),
+            max_learnings=int(getattr(args, "max_learnings", 60)),
+        )
+        filtered_index_path = state_dir / "filtered_learnings_index.md"
+        filtered_index_path.write_text(build_filtered_learnings_index(learnings_result), encoding="utf-8")
+
+    digest_md = build_train_digest(
+        repo,
+        train_items,
+        len(sealed_tasks),
+        cutoff_ts,
+        source_used,
+        learnings_result=learnings_result,
+    )
     digest_path = state_dir / "train_digest.md"
     digest_path.write_text(digest_md, encoding="utf-8")
 
-    summary = {
+    summary: Dict[str, Any] = {
         "source": source_used,
         "state_dir": str(state_dir),
         "train_digest_path": str(digest_path),
@@ -1291,6 +1779,10 @@ def cmd_mine(args: argparse.Namespace) -> int:
         "holdout_count": len(sealed_tasks),
         "cutoff_ts": cutoff_ts,
     }
+    if learnings_result is not None and filtered_index_path is not None:
+        summary["learnings_stats"] = learnings_result["stats"]
+        summary["filtered_learnings_index_path"] = str(filtered_index_path)
+
     if args.json:
         print(json.dumps(summary, indent=2))
     elif args.markdown:
@@ -1298,9 +1790,18 @@ def cmd_mine(args: argparse.Namespace) -> int:
         print(f"- Total mined: **{len(items)}**")
         print(f"- Training set: **{len(train_items)}** -> `{digest_path}`")
         print(f"- Sealed holdout set: **{len(sealed_tasks)}** (do NOT open `holdout/` or inspect holdout diffs)")
+        if learnings_result is not None and filtered_index_path is not None:
+            ls = learnings_result["stats"]
+            print(
+                f"- Learnings ingested: **{ls['kept_count']}** kept / {ls['total_scanned']} scanned "
+                f"({ls['selected_count']} summarized in digest) -> `{filtered_index_path}`"
+            )
     else:
         print(f"Mined {len(items)} item(s) via {source_used}: {len(train_items)} train, {len(sealed_tasks)} sealed holdout.")
         print(f"Training digest: {digest_path}")
+        if learnings_result is not None and filtered_index_path is not None:
+            ls = learnings_result["stats"]
+            print(f"Learnings: {ls['kept_count']} kept / {ls['total_scanned']} scanned -> {filtered_index_path}")
     return 0
 
 
@@ -2035,6 +2536,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--holdout-count", type=int, default=5)
     p_mine.add_argument("--max-files", type=int, default=12)
     p_mine.add_argument("--max-diff-lines", type=int, default=600)
+    p_mine.add_argument("--learnings-dir", default=None, help="Optional directory of markdown review-bot learnings.")
+    p_mine.add_argument("--learnings-repo", default=None, help="Override target repo name(s) (comma-separated or '*').")
+    p_mine.add_argument("--max-learnings", type=int, default=60, help="Max detailed learnings included in train_digest.md.")
+    p_mine.add_argument("--include-meta-learnings", action="store_true", help="Include reviewer-meta learnings.")
+    p_mine.add_argument("--allow-undated-learnings", action="store_true", help="Allow undated learnings when a holdout cutoff exists.")
     p_mine.add_argument("--json", action="store_true")
     p_mine.add_argument("--markdown", action="store_true")
     p_mine.set_defaults(func=cmd_mine)
