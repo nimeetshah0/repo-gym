@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import concurrent.futures
 import datetime as dt
 import difflib
 import fnmatch
@@ -14,6 +15,7 @@ import json
 import math
 import os
 import pathlib
+import queue
 import re
 import shlex
 import shutil
@@ -22,10 +24,31 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
+
+_GIT_WORKTREE_LOCK = threading.Lock()
+
+SOURCE_CODE_EXTS = {
+    ".py", ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs",
+    ".ex", ".exs", ".go", ".rs", ".rb", ".java", ".kt", ".cs", ".cpp", ".c", ".h",
+    ".sql", ".graphql", ".gql",
+}
+
+IGNORED_SYMBOL_NAMES = frozenset({
+    "Enum", "Map", "List", "String", "Keyword", "Kernel", "IO", "File", "Path",
+    "Repo", "Ecto", "Logger", "Task", "Agent", "GenServer", "Oban", "JSON",
+    "Math", "Object", "Array", "Promise", "Date", "Number", "RegExp",
+    "console", "process", "window", "document", "os", "sys", "json", "re",
+    "math", "time", "datetime", "pathlib", "typing", "unittest", "pytest",
+    "git", "npm", "npx", "mix", "cargo", "go", "python", "python3", "node",
+    "claude", "repo-gym", "verigate", "perf-gym", "describe", "it", "test",
+    "expect", "assert", "print", "len", "str", "int", "float", "bool", "dict",
+    "list", "set", "tuple", "range", "sum", "min", "max", "abs", "sorted",
+})
 
 ROOT_HARNESS_FILES = ("CLAUDE.md", "AGENTS.md")
 CHATTER_RE = re.compile(
@@ -2092,10 +2115,15 @@ def cmd_mine(args: argparse.Namespace) -> int:
     digest_path = state_dir / "train_digest.md"
     digest_path.write_text(digest_md, encoding="utf-8")
 
+    train_graph = build_train_graph(train_items)
+    train_graph_path = state_dir / "train_graph.json"
+    write_json(train_graph_path, train_graph)
+
     summary: Dict[str, Any] = {
         "source": source_used,
         "state_dir": str(state_dir),
         "train_digest_path": str(digest_path),
+        "train_graph_path": str(train_graph_path),
         "train_review_comments_path": str(comments_jsonl_path),
         "train_review_comment_count": review_comment_count,
         "holdout_manifest_path": str(state_dir / "holdout.json"),
@@ -2144,10 +2172,220 @@ def _added_lines_diff(old_text: str, new_text: str) -> str:
     return "\n".join(added)
 
 
+# ---------------------------------------------------------------------------
+# Symbol/Path Freshness & Spatio-Temporal Navigation Graph
+# ---------------------------------------------------------------------------
+
+_PY_DEF_RE = re.compile(r"^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\b")
+_PY_CLS_RE = re.compile(r"^\s*class\s+([A-Za-z_]\w*)\b")
+_JS_FN_RE = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$]\w*)\b")
+_JS_TYPE_RE = re.compile(r"^\s*(?:export\s+)?(?:class|interface|type)\s+([A-Za-z_$]\w*)\b")
+_JS_VAR_RE = re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=")
+_EX_MOD_RE = re.compile(r"^\s*defmodule\s+([A-Za-z0-9_.]+)\b")
+_EX_DEF_RE = re.compile(r"^\s*def(?:p|macro|macrop|guard|guardp)?\s+([a-z_][A-Za-z0-9_]*[!?]?)\b")
+_GO_FN_RE = re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\b")
+_GO_TYPE_RE = re.compile(r"^\s*type\s+([A-Za-z_]\w*)\b")
+_RS_FN_RE = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\b")
+_RS_TYPE_RE = re.compile(r"^\s*(?:pub\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)\b")
+_RB_DEF_RE = re.compile(r"^\s*(?:def|class|module)\s+(?:self\.)?([A-Za-z_]\w*[!?]?)\b")
+
+_INLINE_CODE_RE = re.compile(r"`([^`\n]{2,180})`")
+_LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
+_CALL_REF_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*[!?]?)\s*\(")
+_ARITY_REF_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_.]*[!?]?)/(\d+)$")
+_DOTTED_MOD_REF_RE = re.compile(r"^([A-Z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*[!?]?)+)$")
+
+
+def build_head_symbol_index(
+    repo: pathlib.Path,
+    tracked: Sequence[str],
+    max_files: int = 2000,
+) -> Dict[str, Any]:
+    """Index defined symbols and modules from tracked source files at HEAD."""
+    symbols: Set[str] = set()
+    modules: Set[str] = set()
+    by_file: Dict[str, Set[str]] = {}
+    scanned = 0
+    for rel in tracked:
+        if scanned >= max_files:
+            break
+        ext = pathlib.Path(rel).suffix.lower()
+        if ext not in SOURCE_CODE_EXTS:
+            continue
+        p = repo / rel
+        if not p.is_file():
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        scanned += 1
+        file_syms: Set[str] = set()
+        current_ex_mod = ""
+        for line in text.splitlines():
+            if ext == ".py":
+                m = _PY_DEF_RE.match(line) or _PY_CLS_RE.match(line)
+                if m:
+                    name = m.group(1)
+                    file_syms.add(name)
+                    if _PY_CLS_RE.match(line):
+                        modules.add(name)
+            elif ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"):
+                m = _JS_FN_RE.match(line) or _JS_TYPE_RE.match(line) or _JS_VAR_RE.match(line)
+                if m:
+                    name = m.group(1)
+                    file_syms.add(name)
+                    if _JS_TYPE_RE.match(line):
+                        modules.add(name)
+            elif ext in (".ex", ".exs"):
+                mm = _EX_MOD_RE.match(line)
+                if mm:
+                    current_ex_mod = mm.group(1)
+                    modules.add(current_ex_mod)
+                    file_syms.add(current_ex_mod)
+                    short = current_ex_mod.split(".")[-1]
+                    modules.add(short)
+                    file_syms.add(short)
+                    continue
+                md = _EX_DEF_RE.match(line)
+                if md:
+                    fname = md.group(1)
+                    file_syms.add(fname)
+                    if current_ex_mod:
+                        file_syms.add(f"{current_ex_mod}.{fname}")
+                        file_syms.add(f"{current_ex_mod.split('.')[-1]}.{fname}")
+            elif ext == ".go":
+                m = _GO_FN_RE.match(line) or _GO_TYPE_RE.match(line)
+                if m:
+                    file_syms.add(m.group(1))
+                    if _GO_TYPE_RE.match(line):
+                        modules.add(m.group(1))
+            elif ext == ".rs":
+                m = _RS_FN_RE.match(line) or _RS_TYPE_RE.match(line)
+                if m:
+                    file_syms.add(m.group(1))
+                    if _RS_TYPE_RE.match(line):
+                        modules.add(m.group(1))
+            elif ext == ".rb":
+                m = _RB_DEF_RE.match(line)
+                if m:
+                    file_syms.add(m.group(1))
+        if file_syms:
+            by_file[rel] = file_syms
+            symbols.update(file_syms)
+    return {"symbols": symbols, "modules": modules, "by_file": by_file}
+
+
+def extract_harness_code_refs(markdown_text: str) -> Tuple[List[str], List[str]]:
+    """Extract inline-backticked repo paths and callable/qualified symbol refs."""
+    cleaned = FENCED_BLOCK_RE.sub("", markdown_text)
+    path_refs: List[str] = []
+    sym_refs: List[str] = []
+    seen_p: Set[str] = set()
+    seen_s: Set[str] = set()
+
+    for m in _INLINE_CODE_RE.finditer(cleaned):
+        raw = m.group(1).strip()
+        if not raw or "://" in raw or " " in raw:
+            continue
+        if raw.startswith(("/", ".claude/", ".git/", "~")):
+            continue
+        # 1. Path ref check
+        cand_path = _LINE_SUFFIX_RE.sub("", raw)
+        if "/" in cand_path and not any(ch in cand_path for ch in ("*", "?", "{", "}", "(", ")", "<", ">")):
+            ext = pathlib.Path(cand_path).suffix.lower()
+            if ext in SOURCE_CODE_EXTS:
+                if cand_path not in seen_p:
+                    seen_p.add(cand_path)
+                    path_refs.append(cand_path)
+                continue
+        # 2. Symbol ref checks (call syntax, Elixir arity, PascalCase dotted module/fn)
+        sym: Optional[str] = None
+        mc = _CALL_REF_RE.match(raw)
+        ma = _ARITY_REF_RE.match(raw)
+        md = _DOTTED_MOD_REF_RE.match(raw)
+        if ma:
+            sym = ma.group(1)
+        elif mc:
+            sym = mc.group(1)
+        elif md:
+            ext = pathlib.Path(md.group(1)).suffix.lower()
+            if ext not in SOURCE_CODE_EXTS and ext not in DOC_OR_CONFIG_EXTS:
+                sym = md.group(1)
+        if not sym:
+            continue
+        root_tok = sym.split(".")[0]
+        if sym in IGNORED_SYMBOL_NAMES or root_tok in IGNORED_SYMBOL_NAMES:
+            continue
+        if sym.startswith(("test_", "_")) or len(sym) < 3:
+            continue
+        if sym not in seen_s:
+            seen_s.add(sym)
+            sym_refs.append(sym)
+    return path_refs, sym_refs
+
+
+def build_train_graph(train_items: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Build holdout-safe file hotspot and co-change graph from training items."""
+    file_bugfixes: collections.Counter[str] = collections.Counter()
+    file_reverts: collections.Counter[str] = collections.Counter()
+    file_touches: collections.Counter[str] = collections.Counter()
+    cochange_raw: Dict[str, collections.Counter[str]] = collections.defaultdict(collections.Counter)
+    train_prs: List[Dict[str, Any]] = []
+
+    for item in train_items:
+        title = str(item.get("title") or "").strip()
+        body = str(item.get("body") or "")
+        item_id = str(item.get("id") or "")
+        prod_files = sorted({
+            f for f in (item.get("files") or [])
+            if not is_harness_path(f) and classify_path(f) == "prod"
+        })
+        if not prod_files:
+            continue
+        is_fix = bool(BUG_FIX_RE.search(title)) or bool(BUG_FIX_RE.search(body))
+        is_rev = bool(REVERT_RE.search(title))
+        for f in prod_files:
+            file_touches[f] += 1
+            if is_fix:
+                file_bugfixes[f] += 1
+            if is_rev:
+                file_reverts[f] += 1
+        if 2 <= len(prod_files) <= 12:
+            for i in range(len(prod_files)):
+                for j in range(i + 1, len(prod_files)):
+                    a, b = prod_files[i], prod_files[j]
+                    cochange_raw[a][b] += 1
+                    cochange_raw[b][a] += 1
+        if len(train_prs) < 500:
+            train_prs.append({
+                "id": item_id,
+                "title": title[:160],
+                "files": prod_files[:10],
+                "is_fix": is_fix,
+            })
+
+    cochange: Dict[str, Dict[str, int]] = {}
+    for f, ctr in cochange_raw.items():
+        cochange[f] = dict(ctr.most_common(15))
+
+    return {
+        "version": VERSION,
+        "file_bugfixes": dict(file_bugfixes),
+        "file_reverts": dict(file_reverts),
+        "file_touches": dict(file_touches),
+        "cochange": cochange,
+        "train_prs": train_prs,
+    }
+
+
 def audit_harness(
     repo: pathlib.Path,
     state_dir: pathlib.Path,
     max_claude_md_lines: int = 150,
+    check_symbols: bool = True,
+    strict_symbols: bool = False,
+    check_all: bool = False,
 ) -> Dict[str, Any]:
     files = collect_harness_files(repo)
     backup_files = _load_backup_harness(state_dir)
@@ -2263,6 +2501,53 @@ def audit_harness(
                     if overlap:
                         add("ERROR", "HOLDOUT_LEAKAGE", rel, f"5-gram overlap with holdout task {task_id}: '{overlap[0]}'.")
 
+    # 5. Automated path & symbol freshness check against HEAD
+    if check_symbols and tracked:
+        sym_index = build_head_symbol_index(repo, tracked)
+        all_syms: Set[str] = sym_index["symbols"]
+        all_mods: Set[str] = sym_index["modules"]
+        all_syms_list: List[str] = sorted(all_syms)
+        tracked_set = set(tracked)
+        stale_sev = "ERROR" if strict_symbols else "WARN"
+        for rel, raw in files.items():
+            if not check_all and rel in unchanged_files:
+                continue
+            if not rel.endswith(".md"):
+                continue
+            new_text = raw.decode("utf-8", errors="replace")
+            if not check_all and rel in backup_files:
+                old_text = backup_files[rel].decode("utf-8", errors="replace")
+                scan_text = _added_lines_diff(old_text, new_text)
+            else:
+                scan_text = new_text
+            if not scan_text.strip():
+                continue
+            path_refs, sym_refs = extract_harness_code_refs(scan_text)
+            for pref in path_refs:
+                if pref not in tracked_set and not (repo / pref).exists():
+                    add(
+                        stale_sev,
+                        "STALE_PATH_REF",
+                        rel,
+                        f"Referenced path `{pref}` does not exist at HEAD.",
+                    )
+            for sref in sym_refs:
+                bare = sref.split(".")[-1]
+                mod_prefix = sref.split(".")[0]
+                if sref in all_syms or sref in all_mods:
+                    continue
+                if "." in sref and (bare in all_syms or mod_prefix in all_mods):
+                    if bare in all_syms and mod_prefix in all_mods:
+                        continue
+                suggestions = difflib.get_close_matches(bare, all_syms_list, n=1, cutoff=0.75)
+                hint = f" Did you mean `{suggestions[0]}`?" if suggestions else ""
+                add(
+                    stale_sev,
+                    "STALE_SYMBOL_REF",
+                    rel,
+                    f"Referenced symbol `{sref}` was not found in tracked source files.{hint}",
+                )
+
     errors = [f for f in findings if f["severity"] == "ERROR"]
     warnings = [f for f in findings if f["severity"] == "WARN"]
     fingerprint = compute_harness_fingerprint(files)
@@ -2283,7 +2568,14 @@ def audit_harness(
 def cmd_audit_harness(args: argparse.Namespace) -> int:
     repo = pathlib.Path(args.repo).resolve()
     state_dir = resolve_state_dir(repo, args.state_dir)
-    result = audit_harness(repo, state_dir, max_claude_md_lines=args.max_claude_md_lines)
+    result = audit_harness(
+        repo,
+        state_dir,
+        max_claude_md_lines=args.max_claude_md_lines,
+        check_symbols=bool(args.check_symbols),
+        strict_symbols=bool(args.strict_symbols),
+        check_all=bool(args.check_all),
+    )
 
     if args.json:
         print(json.dumps(result, indent=2))
@@ -2353,7 +2645,8 @@ def _create_sandbox(repo: pathlib.Path, sandbox_path: pathlib.Path, rev: str, is
     sandbox_path.parent.mkdir(parents=True, exist_ok=True)
 
     if isolation == "worktree":
-        run_cmd(["git", "worktree", "add", "--detach", str(sandbox_path), rev], cwd=repo, check=True)
+        with _GIT_WORKTREE_LOCK:
+            run_cmd(["git", "worktree", "add", "--detach", str(sandbox_path), rev], cwd=repo, check=True)
         return
 
     # Archive isolation: extract snapshot with zero future commits in .git
@@ -2381,10 +2674,11 @@ def _create_sandbox(repo: pathlib.Path, sandbox_path: pathlib.Path, rev: str, is
 
 def _remove_sandbox(repo: pathlib.Path, sandbox_path: pathlib.Path, isolation: str = "archive") -> None:
     if isolation == "worktree":
-        run_cmd(["git", "worktree", "remove", "--force", str(sandbox_path)], cwd=repo)
-        if sandbox_path.exists():
-            shutil.rmtree(sandbox_path, ignore_errors=True)
-        run_cmd(["git", "worktree", "prune"], cwd=repo)
+        with _GIT_WORKTREE_LOCK:
+            run_cmd(["git", "worktree", "remove", "--force", str(sandbox_path)], cwd=repo)
+            if sandbox_path.exists():
+                shutil.rmtree(sandbox_path, ignore_errors=True)
+            run_cmd(["git", "worktree", "prune"], cwd=repo)
     else:
         if sandbox_path.exists():
             shutil.rmtree(sandbox_path, ignore_errors=True)
@@ -2397,6 +2691,7 @@ def _run_teardown(
     task_label: str = "",
     arm_name: str = "",
     trial_idx: int = 0,
+    worker_id: int = 1,
 ) -> None:
     if not teardown_cmd or not sandbox_path.exists():
         return
@@ -2405,6 +2700,7 @@ def _run_teardown(
     env["REPO_GYM_TASK_INDEX"] = task_label
     env["REPO_GYM_ARM"] = arm_name
     env["REPO_GYM_TRIAL"] = str(trial_idx)
+    env["REPO_GYM_WORKER_ID"] = str(worker_id)
     try:
         run_shell(teardown_cmd, cwd=sandbox_path, env=env, timeout=timeout)
     except Exception as exc:  # noqa: BLE001
@@ -2612,15 +2908,21 @@ def _run_single_trial(
     isolate_claude: bool,
     empty_mcp_path: pathlib.Path,
     keep_worktrees: bool,
+    worker_id: int = 1,
+    workers_total: int = 1,
 ) -> Dict[str, Any]:
     start = time.monotonic()
     test_cmd = _format_test_cmd(test_cmd_tmpl, task["test_files"])
+    hook_env = dict(os.environ)
+    hook_env["REPO_GYM_WORKER_ID"] = str(worker_id)
+    if workers_total > 1 and "mix" in test_cmd_tmpl and "MIX_TEST_PARTITION" not in hook_env:
+        hook_env["MIX_TEST_PARTITION"] = str(worker_id)
     try:
         _create_sandbox(repo, wt_path, task["base_commit"], isolation=isolation)
         overlaid = _overlay_harness(wt_path, harness_files)
 
         if setup_cmd:
-            s_proc = run_shell(setup_cmd, cwd=wt_path, timeout=setup_timeout)
+            s_proc = run_shell(setup_cmd, cwd=wt_path, env=hook_env, timeout=setup_timeout)
             if s_proc.returncode != 0:
                 return {
                     "arm": arm_name,
@@ -2669,6 +2971,9 @@ def _run_single_trial(
         env = dict(os.environ)
         env.pop("CLAUDECODE", None)
         env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        env["REPO_GYM_WORKER_ID"] = str(worker_id)
+        if workers_total > 1 and "mix" in test_cmd_tmpl and "MIX_TEST_PARTITION" not in env:
+            env["MIX_TEST_PARTITION"] = str(worker_id)
 
         timed_out = False
         agent_stdout = ""
@@ -2723,7 +3028,7 @@ def _run_single_trial(
             test_tail = f"Failed to apply sealed test patch: {apply_proc.stderr.strip()}"
             passed = False
         else:
-            t_proc = run_shell(test_cmd, cwd=wt_path, timeout=test_timeout)
+            t_proc = run_shell(test_cmd, cwd=wt_path, env=hook_env, timeout=test_timeout)
             test_rc = t_proc.returncode
             passed = test_rc == 0
             test_tail = (t_proc.stderr + "\n" + t_proc.stdout).strip()[-800:]
@@ -2758,7 +3063,15 @@ def _run_single_trial(
             "diff_stat": diff_stat_proc.stdout.strip(),
         }
     finally:
-        _run_teardown(teardown_cmd, wt_path, timeout=setup_timeout, task_label=task_label, arm_name=arm_name, trial_idx=trial_idx)
+        _run_teardown(
+            teardown_cmd,
+            wt_path,
+            timeout=setup_timeout,
+            task_label=task_label,
+            arm_name=arm_name,
+            trial_idx=trial_idx,
+            worker_id=worker_id,
+        )
         if not keep_worktrees:
             _remove_sandbox(repo, wt_path, isolation=isolation)
 
@@ -2902,10 +3215,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     treated_fp = compute_harness_fingerprint(treated_files)
 
     run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    run_wt_root = state_dir / "worktrees" / run_id
-    run_dir = state_dir / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
-    partial_path = run_dir / "partial.jsonl"
+    resume_arg = getattr(args, "resume", None)
+    force_resume = bool(getattr(args, "force_resume", False))
+    workers = max(1, int(getattr(args, "workers", 1) or 1))
+    arms_to_run = ["baseline", "treated"] if args.arms == "both" else [args.arms]
+    num_trials = max(1, int(args.trials))
 
     empty_mcp_path = state_dir / "empty_mcp.json"
     empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
@@ -2913,7 +3227,6 @@ def cmd_eval(args: argparse.Namespace) -> int:
     agent_timeout = int(args.agent_timeout if args.agent_timeout is not None else args.timeout)
     setup_timeout = int(args.setup_timeout if args.setup_timeout is not None else min(args.timeout, 600))
     test_timeout = int(args.test_timeout if args.test_timeout is not None else min(args.timeout, 600))
-    num_trials = max(1, int(args.trials))
 
     allowed_tools = args.allowed_tools
     if not allowed_tools and args.permission_mode == "acceptEdits" and args.auto_allow_test_cmd:
@@ -2926,88 +3239,199 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     validated: List[Tuple[str, Dict[str, Any]]] = []
     skipped: List[Dict[str, Any]] = []
-    for idx, task in enumerate(holdout.get("tasks", []), start=1):
-        if len(validated) >= args.limit:
-            break
-        task_label = f"Task {len(validated) + 1}"
-        log_progress(f"[preflight] Checking candidate {idx}...")
-        status, detail = _run_preflight_task(
-            repo=repo,
-            run_wt_root=run_wt_root,
-            task=task,
-            test_cmd_tmpl=args.test_cmd,
-            setup_cmd=args.setup_cmd,
-            teardown_cmd=args.teardown_cmd,
-            verify_gold=args.verify_gold,
-            isolation=args.isolation,
-            setup_timeout=setup_timeout,
-            test_timeout=test_timeout,
-            task_label=f"candidate-{idx}",
-        )
-        if status == "VALID":
-            log_progress(f"[preflight] {task_label}: VALID")
-            validated.append((task_label, task))
+    existing_trials: Dict[Tuple[str, str, int], Dict[str, Any]] = {}
+    tasks_by_id = {str(t.get("id")): t for t in holdout.get("tasks", [])}
+
+    if resume_arg:
+        runs_root = state_dir / "runs"
+        if resume_arg == "latest":
+            candidates = sorted(
+                [d for d in runs_root.iterdir() if d.is_dir() and ((d / "run_meta.json").is_file() or (d / "partial.jsonl").is_file())],
+                key=lambda p: p.name,
+                reverse=True,
+            ) if runs_root.is_dir() else []
+            if not candidates:
+                raise RepoGymError("No previous run found to resume under runs/.", code="NO_RESUME_RUN")
+            run_dir = candidates[0]
+            run_id = run_dir.name
         else:
-            log_progress(f"[preflight] Candidate {idx}: {status}")
-            skipped.append({"id": task["id"], "reason": status, "detail": detail})
+            run_id = str(resume_arg)
+            run_dir = runs_root / run_id
+            if not run_dir.is_dir():
+                raise RepoGymError(f"Resume run directory not found: {run_dir}", code="NO_RESUME_RUN")
 
-    arms_to_run = ["baseline", "treated"] if args.arms == "both" else [args.arms]
+        meta_path = run_dir / "run_meta.json"
+        if meta_path.is_file():
+            meta = read_json(meta_path)
+            if not force_resume:
+                if meta.get("baseline_fingerprint") != baseline_fp or meta.get("treated_fingerprint") != treated_fp:
+                    raise RepoGymError(
+                        "Harness fingerprint changed since the interrupted run; pass --force-resume to continue anyway.",
+                        code="RESUME_MISMATCH",
+                    )
+            for idx_v, tid in enumerate(meta.get("validated_task_ids") or [], start=1):
+                if tid in tasks_by_id:
+                    validated.append((f"Task {idx_v}", tasks_by_id[tid]))
+            skipped = list(meta.get("skipped") or [])
+
+        partial_path = run_dir / "partial.jsonl"
+        if partial_path.is_file():
+            for raw_line in partial_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                raw_line = raw_line.strip()
+                if not raw_line:
+                    continue
+                try:
+                    row_p = json.loads(raw_line)
+                except ValueError:
+                    continue
+                tid = str(row_p.get("task_id") or "")
+                arm_p = str(row_p.get("arm") or "")
+                tr_p = int(row_p.get("trial") or 0)
+                if tid and arm_p and tr_p > 0:
+                    existing_trials[(tid, arm_p, tr_p)] = row_p
+        log_progress(f"[resume] Resuming run {run_id}: {len(existing_trials)} trial(s) already complete.")
+        run_wt_root = state_dir / "worktrees" / run_id
+    else:
+        run_wt_root = state_dir / "worktrees" / run_id
+        run_dir = state_dir / "runs" / run_id
+        run_dir.mkdir(parents=True, exist_ok=True)
+        partial_path = run_dir / "partial.jsonl"
+
+    if not validated:
+        for idx, task in enumerate(holdout.get("tasks", []), start=1):
+            if len(validated) >= args.limit:
+                break
+            task_label = f"Task {len(validated) + 1}"
+            log_progress(f"[preflight] Checking candidate {idx}...")
+            status, detail = _run_preflight_task(
+                repo=repo,
+                run_wt_root=run_wt_root,
+                task=task,
+                test_cmd_tmpl=args.test_cmd,
+                setup_cmd=args.setup_cmd,
+                teardown_cmd=args.teardown_cmd,
+                verify_gold=args.verify_gold,
+                isolation=args.isolation,
+                setup_timeout=setup_timeout,
+                test_timeout=test_timeout,
+                task_label=f"candidate-{idx}",
+            )
+            if status == "VALID":
+                log_progress(f"[preflight] {task_label}: VALID")
+                validated.append((task_label, task))
+            else:
+                log_progress(f"[preflight] Candidate {idx}: {status}")
+                skipped.append({"id": task["id"], "reason": status, "detail": detail})
+
+    write_json(run_dir / "run_meta.json", {
+        "run_id": run_id,
+        "baseline_fingerprint": baseline_fp,
+        "treated_fingerprint": treated_fp,
+        "validated_task_ids": [t["id"] for _lbl, t in validated],
+        "skipped": skipped,
+        "arms": arms_to_run,
+        "trials": num_trials,
+        "test_cmd": args.test_cmd,
+    })
+
     total_runs = len(validated) * len(arms_to_run) * num_trials
-    completed_runs = 0
-    results: List[Dict[str, Any]] = []
+    trial_results_map: Dict[Tuple[str, str, int], Dict[str, Any]] = dict(existing_trials)
+    pending: List[Tuple[str, Dict[str, Any], str, int]] = []
+    for task_label, task in validated:
+        for arm in arms_to_run:
+            for t_idx in range(1, num_trials + 1):
+                key = (task["id"], arm, t_idx)
+                if key not in trial_results_map:
+                    pending.append((task_label, task, arm, t_idx))
 
-    with partial_path.open("w", encoding="utf-8") as partial_fh:
-        for task_label, task in validated:
-            row: Dict[str, Any] = {
-                "id": task["id"],
-                "label": task_label,
-                "title": task.get("title", ""),
-                "prod_files": task.get("prod_files", []),
-                "baseline": None,
-                "treated": None,
-            }
-            for arm in arms_to_run:
-                h_files = baseline_files if arm == "baseline" else treated_files
-                arm_trials: List[Dict[str, Any]] = []
-                for t_idx in range(1, num_trials + 1):
-                    wt_path = run_wt_root / f"{task['id']}-{arm}-t{t_idx}"
-                    trial_res = _run_single_trial(
-                        repo=repo,
-                        wt_path=wt_path,
-                        task=task,
-                        task_label=task_label,
-                        arm_name=arm,
-                        trial_idx=t_idx,
-                        harness_files=h_files,
-                        test_cmd_tmpl=args.test_cmd,
-                        setup_cmd=args.setup_cmd,
-                        teardown_cmd=args.teardown_cmd,
-                        claude_cmd=args.claude_cmd,
-                        max_turns=args.max_turns,
-                        agent_timeout=agent_timeout,
-                        setup_timeout=setup_timeout,
-                        test_timeout=test_timeout,
-                        permission_mode=args.permission_mode,
-                        allowed_tools=allowed_tools,
-                        model=args.model,
-                        isolation=args.isolation,
-                        isolate_claude=args.isolate_claude,
-                        empty_mcp_path=empty_mcp_path,
-                        keep_worktrees=args.keep_worktrees,
-                    )
-                    arm_trials.append(trial_res)
-                    completed_runs += 1
-                    verdict_lbl = "PASS" if trial_res["passed"] else "FAIL"
-                    cost_lbl = f"${trial_res['cost_usd']:.2f}" if trial_res.get("cost_usd") is not None else "n/a"
-                    log_progress(
-                        f"[{completed_runs}/{total_runs}] {task_label} (t{t_idx}/{num_trials}) {arm}: {verdict_lbl} | "
-                        f"turns={trial_res.get('effective_turns')} tools={trial_res.get('tool_calls')} "
-                        f"{trial_res['duration_sec']}s {cost_lbl}"
-                    )
-                    partial_fh.write(json.dumps({"task_label": task_label, **trial_res}) + "\n")
-                    partial_fh.flush()
-                row[arm] = _aggregate_arm_trials(arm, arm_trials)
-            results.append(row)
+    completed_runs = total_runs - len(pending)
+    io_lock = threading.Lock()
+    open_mode = "a" if (resume_arg and partial_path.is_file()) else "w"
+
+    with partial_path.open(open_mode, encoding="utf-8") as partial_fh:
+        def _exec_item(item: Tuple[str, Dict[str, Any], str, int], wid: int) -> None:
+            nonlocal completed_runs
+            task_label, task, arm, t_idx = item
+            h_files = baseline_files if arm == "baseline" else treated_files
+            wt_path = run_wt_root / f"{task['id']}-{arm}-t{t_idx}"
+            trial_res = _run_single_trial(
+                repo=repo,
+                wt_path=wt_path,
+                task=task,
+                task_label=task_label,
+                arm_name=arm,
+                trial_idx=t_idx,
+                harness_files=h_files,
+                test_cmd_tmpl=args.test_cmd,
+                setup_cmd=args.setup_cmd,
+                teardown_cmd=args.teardown_cmd,
+                claude_cmd=args.claude_cmd,
+                max_turns=args.max_turns,
+                agent_timeout=agent_timeout,
+                setup_timeout=setup_timeout,
+                test_timeout=test_timeout,
+                permission_mode=args.permission_mode,
+                allowed_tools=allowed_tools,
+                model=args.model,
+                isolation=args.isolation,
+                isolate_claude=args.isolate_claude,
+                empty_mcp_path=empty_mcp_path,
+                keep_worktrees=args.keep_worktrees,
+                worker_id=wid,
+                workers_total=workers,
+            )
+            with io_lock:
+                trial_results_map[(task["id"], arm, t_idx)] = trial_res
+                completed_runs += 1
+                verdict_lbl = "PASS" if trial_res["passed"] else "FAIL"
+                cost_lbl = f"${trial_res['cost_usd']:.2f}" if trial_res.get("cost_usd") is not None else "n/a"
+                w_lbl = f" [w{wid}]" if workers > 1 else ""
+                log_progress(
+                    f"[{completed_runs}/{total_runs}]{w_lbl} {task_label} (t{t_idx}/{num_trials}) {arm}: {verdict_lbl} | "
+                    f"turns={trial_res.get('effective_turns')} tools={trial_res.get('tool_calls')} "
+                    f"{trial_res['duration_sec']}s {cost_lbl}"
+                )
+                partial_fh.write(json.dumps({"task_id": task["id"], "task_label": task_label, **trial_res}) + "\n")
+                partial_fh.flush()
+
+        if workers <= 1 or len(pending) <= 1:
+            for item in pending:
+                _exec_item(item, 1)
+        else:
+            wid_q: "queue.Queue[int]" = queue.Queue()
+            for wid in range(1, workers + 1):
+                wid_q.put(wid)
+
+            def _pool_task(item: Tuple[str, Dict[str, Any], str, int]) -> None:
+                wid = wid_q.get()
+                try:
+                    _exec_item(item, wid)
+                finally:
+                    wid_q.put(wid)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(_pool_task, it) for it in pending]
+                for fut in concurrent.futures.as_completed(futs):
+                    fut.result()
+
+    results: List[Dict[str, Any]] = []
+    for task_label, task in validated:
+        row: Dict[str, Any] = {
+            "id": task["id"],
+            "label": task_label,
+            "title": task.get("title", ""),
+            "prod_files": task.get("prod_files", []),
+            "baseline": None,
+            "treated": None,
+        }
+        for arm in arms_to_run:
+            arm_trials = [
+                trial_results_map[(task["id"], arm, t_idx)]
+                for t_idx in range(1, num_trials + 1)
+                if (task["id"], arm, t_idx) in trial_results_map
+            ]
+            row[arm] = _aggregate_arm_trials(arm, arm_trials)
+        results.append(row)
 
     scorecard = compute_scorecard(results)
     full_report = {
@@ -3019,6 +3443,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "teardown_cmd": args.teardown_cmd,
         "isolation": args.isolation,
         "isolate_claude": args.isolate_claude,
+        "workers": workers,
+        "resumed": bool(resume_arg),
         "trials": num_trials,
         "allowed_tools": allowed_tools,
         "arms": args.arms,
@@ -3147,6 +3573,212 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand: guide (Spatio-Temporal Task Navigation)
+# ---------------------------------------------------------------------------
+
+def build_navigation_guide(
+    repo: pathlib.Path,
+    state_dir: pathlib.Path,
+    task: str = "",
+    seed_files: Optional[Sequence[str]] = None,
+    top: int = 8,
+) -> Dict[str, Any]:
+    """Build a holdout-safe task navigation brief (entrypoints, co-change, hotspots, rules, reviews)."""
+    tracked = [f for f in git_tracked_files(repo) if not is_harness_path(f) and classify_path(f) == "prod"]
+    tracked_set = set(tracked)
+    graph_path = state_dir / "train_graph.json"
+    graph = read_json(graph_path) if graph_path.is_file() else {}
+    file_bugfixes: Dict[str, int] = graph.get("file_bugfixes") or {}
+    file_reverts: Dict[str, int] = graph.get("file_reverts") or {}
+    file_touches: Dict[str, int] = graph.get("file_touches") or {}
+    cochange: Dict[str, Dict[str, int]] = graph.get("cochange") or {}
+    train_prs: List[Dict[str, Any]] = graph.get("train_prs") or []
+
+    sym_index = build_head_symbol_index(repo, tracked)
+    by_file: Dict[str, Set[str]] = sym_index["by_file"]
+
+    tokens = {
+        t.lower()
+        for t in WORD_TOKEN_RE.findall(task or "")
+        if len(t) >= 3 and t.lower() not in STOP_TOKENS
+    }
+    seed_norm = {s.replace("\\", "/").lstrip("./") for s in (seed_files or []) if s}
+
+    scores: Dict[str, float] = {}
+    reasons: Dict[str, List[str]] = collections.defaultdict(list)
+    for rel in tracked:
+        sc = 0.0
+        if rel in seed_norm:
+            sc += 20.0
+            reasons[rel].append("seed")
+        if tokens:
+            path_toks = {t.lower() for t in WORD_TOKEN_RE.findall(rel) if len(t) >= 3}
+            pm = sorted(tokens & path_toks)
+            if pm:
+                sc += 4.0 * len(pm)
+                reasons[rel].append(f"path:{','.join(pm[:3])}")
+            file_sym_toks = {t.lower() for s in by_file.get(rel, set()) for t in WORD_TOKEN_RE.findall(s) if len(t) >= 3}
+            sm = sorted(tokens & file_sym_toks)
+            if sm:
+                sc += min(9.0, 3.0 * len(sm))
+                reasons[rel].append(f"symbol:{','.join(sm[:3])}")
+        if sc > 0:
+            scores[rel] = sc
+
+    if tokens and train_prs:
+        for pr in train_prs:
+            title_toks = {t.lower() for t in WORD_TOKEN_RE.findall(str(pr.get("title") or "")) if len(t) >= 3}
+            if len(tokens & title_toks) >= 1:
+                for pf in pr.get("files") or []:
+                    if pf in tracked_set:
+                        scores[pf] = scores.get(pf, 0.0) + 2.0
+                        if "history" not in reasons[pf]:
+                            reasons[pf].append("history")
+
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))[: max(1, int(top))]
+    entrypoints = [
+        {
+            "file": f,
+            "score": round(sc, 1),
+            "reasons": reasons[f],
+            "bugfixes": int(file_bugfixes.get(f, 0)),
+            "reverts": int(file_reverts.get(f, 0)),
+            "touches": int(file_touches.get(f, 0)),
+        }
+        for f, sc in ranked
+    ]
+    entry_set = {e["file"] for e in entrypoints}
+
+    neighbor_scores: collections.Counter[str] = collections.Counter()
+    neighbor_sources: Dict[str, List[str]] = collections.defaultdict(list)
+    for ep in entrypoints:
+        ef = ep["file"]
+        for nb, cnt in (cochange.get(ef) or {}).items():
+            if nb in entry_set or nb not in tracked_set:
+                continue
+            neighbor_scores[nb] += int(cnt)
+            neighbor_sources[nb].append(ef)
+
+    cochange_neighbors = [
+        {
+            "file": nb,
+            "cochange_count": int(cnt),
+            "touches": int(file_touches.get(nb, 0)),
+            "with": neighbor_sources[nb][:3],
+            "bugfixes": int(file_bugfixes.get(nb, 0)),
+        }
+        for nb, cnt in neighbor_scores.most_common(max(4, int(top)))
+    ]
+
+    all_paths = [e["file"] for e in entrypoints] + [n["file"] for n in cochange_neighbors]
+    active_rules = _active_rules_for_paths(repo, all_paths) if all_paths else []
+
+    hotspots = [
+        {
+            "file": f,
+            "bugfixes": int(file_bugfixes.get(f, 0)),
+            "reverts": int(file_reverts.get(f, 0)),
+        }
+        for f in all_paths
+        if int(file_bugfixes.get(f, 0)) > 0 or int(file_reverts.get(f, 0)) > 0
+    ]
+
+    # Pull matching historical review lessons (strictly from pre-cutoff train_review_comments.jsonl)
+    review_lessons: List[Dict[str, Any]] = []
+    comments_path = state_dir / "train_review_comments.jsonl"
+    if comments_path.is_file():
+        matched_subs = {subsystem_for_path(p) for p in all_paths}
+        scored_comments: List[Tuple[int, Dict[str, Any]]] = []
+        for raw_ln in comments_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw_ln = raw_ln.strip()
+            if not raw_ln:
+                continue
+            try:
+                rc = json.loads(raw_ln)
+            except ValueError:
+                continue
+            body = " ".join(str(rc.get("body") or "").split())
+            if len(body) < 20 or CHATTER_RE.match(body):
+                continue
+            c_path = str(rc.get("path") or "")
+            c_sub = str(rc.get("subsystem") or "")
+            sc_c = 0
+            if c_path in all_paths:
+                sc_c += 5
+            elif c_sub in matched_subs:
+                sc_c += 2
+            if tokens:
+                body_toks = {t.lower() for t in WORD_TOKEN_RE.findall(body) if len(t) >= 3}
+                sc_c += len(tokens & body_toks)
+            if rc.get("is_resolved"):
+                sc_c += 1
+            if sc_c >= 2:
+                scored_comments.append((sc_c, {
+                    "id": str(rc.get("id") or ""),
+                    "path": c_path,
+                    "subsystem": c_sub,
+                    "snippet": body[:200],
+                }))
+        scored_comments.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
+        review_lessons = [item for _sc, item in scored_comments[:5]]
+
+    return {
+        "repo": str(repo),
+        "task": task,
+        "has_train_graph": graph_path.is_file(),
+        "entrypoints": entrypoints,
+        "cochange_neighbors": cochange_neighbors,
+        "hotspots": hotspots,
+        "active_rules": active_rules,
+        "review_lessons": review_lessons,
+    }
+
+
+def render_guide_markdown(guide: Dict[str, Any]) -> str:
+    lines: List[str] = ["### repo-gym guide (Spatio-Temporal Brief)", ""]
+    if guide.get("task"):
+        lines.append(f"- **Task:** {guide['task']}")
+    lines.append(f"- **Source graph:** `{'train_graph.json (holdout-safe)' if guide.get('has_train_graph') else 'tracked files only (run mine for co-change/hotspots)'}`")
+    if guide.get("active_rules"):
+        lines.append(f"- **Active rules:** {', '.join(f'`{r}`' for r in guide['active_rules'])}")
+    lines.append("")
+    lines.append("#### Likely Entrypoints")
+    if guide.get("entrypoints"):
+        for ep in guide["entrypoints"]:
+            hs = f" [hotspot: {ep['bugfixes']} fix(es), {ep['reverts']} revert(s)]" if (ep["bugfixes"] or ep["reverts"]) else ""
+            lines.append(f"- `{ep['file']}` (score={ep['score']}, {', '.join(ep['reasons'])}){hs}")
+    else:
+        lines.append("- No direct keyword matches found; try passing `--files <path>`.")
+    if guide.get("cochange_neighbors"):
+        lines.extend(["", "#### Co-Change Neighbors (Edit Together History)"])
+        for nb in guide["cochange_neighbors"]:
+            lines.append(f"- `{nb['file']}` (co-changed {nb['cochange_count']}x with {', '.join(f'`{w}`' for w in nb['with'])})")
+    if guide.get("review_lessons"):
+        lines.extend(["", "#### Relevant Past Review Lessons"])
+        for rl in guide["review_lessons"]:
+            loc = rl["path"] or rl["subsystem"]
+            lines.append(f"- `{loc}` ({rl['id']}): {rl['snippet']}")
+    return "\n".join(lines)
+
+
+def cmd_guide(args: argparse.Namespace) -> int:
+    repo = pathlib.Path(args.repo).resolve()
+    state_dir = resolve_state_dir(repo, args.state_dir)
+    guide = build_navigation_guide(
+        repo=repo,
+        state_dir=state_dir,
+        task=str(args.task or ""),
+        seed_files=args.files,
+        top=int(args.top),
+    )
+    if args.json:
+        print(json.dumps(guide, indent=2))
+    else:
+        print(render_guide_markdown(guide))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Argument Parser & Entry Point
 # ---------------------------------------------------------------------------
 
@@ -3195,10 +3827,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--markdown", action="store_true")
     p_mine.set_defaults(func=cmd_mine)
 
-    p_aud = sub.add_parser("audit-harness", help="Audit harness bloat, frontmatter, globs, and holdout leakage.")
+    p_aud = sub.add_parser("audit-harness", help="Audit harness bloat, frontmatter, globs, symbol freshness, and holdout leakage.")
     p_aud.add_argument("--repo", default=".")
     p_aud.add_argument("--state-dir", default=None)
     p_aud.add_argument("--max-claude-md-lines", type=int, default=150)
+    p_aud.add_argument("--check-symbols", dest="check_symbols", action="store_true", default=True, help="Check backticked paths/symbols against HEAD.")
+    p_aud.add_argument("--no-check-symbols", dest="check_symbols", action="store_false")
+    p_aud.add_argument("--strict-symbols", action="store_true", help="Treat stale path/symbol references as ERRORs.")
+    p_aud.add_argument("--check-all", action="store_true", help="Also audit unchanged snapshot harness files.")
     p_aud.add_argument("--strict", action="store_true")
     p_aud.add_argument("--json", action="store_true")
     p_aud.add_argument("--markdown", action="store_true")
@@ -3212,6 +3848,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--teardown-cmd", default=None, help="Optional cleanup hook run in each sandbox before removal.")
     p_eval.add_argument("--limit", type=int, default=5)
     p_eval.add_argument("--trials", type=int, default=1, help="Independent trials per (task, arm).")
+    p_eval.add_argument("--workers", type=int, default=1, help="Parallel sandbox workers (default: 1).")
+    p_eval.add_argument("--resume", default=None, help="Resume an interrupted run ID (or 'latest') from partial.jsonl.")
+    p_eval.add_argument("--force-resume", action="store_true", help="Resume even if harness fingerprint changed.")
     p_eval.add_argument("--max-turns", type=int, default=40)
     p_eval.add_argument("--timeout", type=int, default=1200, help="Fallback timeout in seconds.")
     p_eval.add_argument("--agent-timeout", type=int, default=None, help="Agent subprocess timeout in seconds.")
@@ -3243,6 +3882,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument("--json", action="store_true")
     p_diag.add_argument("--markdown", action="store_true")
     p_diag.set_defaults(func=cmd_diagnose)
+
+    p_guide = sub.add_parser("guide", help="Spatio-temporal task navigation brief (entrypoints, co-change, hotspots, rules, reviews).")
+    p_guide.add_argument("--repo", default=".")
+    p_guide.add_argument("--state-dir", default=None)
+    p_guide.add_argument("--task", default="", help="Task description or keywords.")
+    p_guide.add_argument("--files", nargs="*", default=None, help="Optional seed files.")
+    p_guide.add_argument("--top", type=int, default=8)
+    p_guide.add_argument("--json", action="store_true")
+    p_guide.add_argument("--markdown", action="store_true")
+    p_guide.set_defaults(func=cmd_guide)
 
     return parser
 

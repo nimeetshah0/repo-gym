@@ -56,13 +56,15 @@ Follow [harness-guidelines.md](references/harness-guidelines.md) strictly—bloa
    - Every glob in `paths:` must match ≥ 1 tracked file in the repo.
 3. **`.claude/skills/<workflow>/SKILL.md`** (optional — only when a repeatable multi-step workflow appears ≥ 2 times in training history, e.g., migrations or codegen).
 
-Run the static & leakage auditor:
+Run the static, symbol-freshness, & leakage auditor:
 
 ```bash
 repo-gym audit-harness --repo . --strict --markdown
+# Optional: fail on stale backticked paths/symbols against HEAD
+repo-gym audit-harness --repo . --strict --strict-symbols --markdown
 ```
 
-Fix every `ERROR` (`CLAUDE_MD_BLOAT`, `RULE_FRONTMATTER`, `SKILL_FRONTMATTER`, `HOLDOUT_LEAKAGE`) before running the benchmark.
+Fix every `ERROR` (`CLAUDE_MD_BLOAT`, `RULE_FRONTMATTER`, `SKILL_FRONTMATTER`, `HOLDOUT_LEAKAGE`, and stale refs under `--strict-symbols`) before running the benchmark.
 
 ---
 
@@ -71,7 +73,19 @@ Fix every `ERROR` (`CLAUDE_MD_BLOAT`, `RULE_FRONTMATTER`, `SKILL_FRONTMATTER`, `
 Run the isolated evaluation comparing Arm A (`baseline` from snapshot) vs. Arm B (`treated` from live repo) on the sealed holdout set. See [replay-design.md](references/replay-design.md) for isolation guarantees.
 
 ```bash
-repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] [--teardown-cmd "<cmd>"] --limit 5 --trials 1 --max-turns 40 --markdown
+repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] [--teardown-cmd "<cmd>"] --limit 5 --trials 1 --workers 2 --max-turns 40 --markdown
+# Resume an interrupted run cleanly from partial.jsonl:
+repo-gym eval --repo . --test-cmd "<verified-cmd>" --resume latest --workers 2 --markdown
+```
+
+---
+
+## Bonus: Spatio-Temporal Task Navigation (`guide`)
+
+Use `repo-gym guide` at the start of any feature or bugfix to locate likely entrypoints, historical co-change neighbors, bugfix hotspots, active `.claude/rules/*.md`, and matching pre-cutoff review lessons:
+
+```bash
+repo-gym guide --repo . --task "<short task description>" --markdown
 ```
 
 - Pre-flight validates every holdout task is genuinely **Fail-to-Pass (F2P)** at `base_commit` and passing at `head_commit` before spending Claude turns.

@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.3.0", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.4.0", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -904,6 +904,182 @@ class TestLearningsIngestion(unittest.TestCase):
             self.assertIn("keep-me", fidx)
             self.assertNotIn("drop-post-cutoff", fidx)
             self.assertNotIn("drop-meta", fidx)
+
+
+class TestV040Features(unittest.TestCase):
+    def test_audit_harness_stale_path_and_symbol_freshness(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "symrepo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "src" / "billing.py").write_text(
+                "def calculate_invoice_total(items):\n    return sum(items)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "init billing", "2026-01-01T10:00:00Z")
+            # Snapshot empty harness
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            # Write CLAUDE.md with 1 valid path/symbol, 1 stale path, 1 renamed symbol
+            (repo / "CLAUDE.md").write_text(
+                "# Repo\n"
+                "- Good: `src/billing.py` and `calculate_invoice_total()`\n"
+                "- Bad path: `src/legacy_removed.py`\n"
+                "- Renamed: `calculate_invoice_totl()`\n",
+                encoding="utf-8",
+            )
+            res = repo_gym.audit_harness(repo, state_dir, check_symbols=True, strict_symbols=False)
+            codes = {f["code"] for f in res["findings"]}
+            self.assertIn("STALE_PATH_REF", codes)
+            self.assertIn("STALE_SYMBOL_REF", codes)
+            self.assertTrue(res["passed"])  # WARN by default
+            sym_finding = next(f for f in res["findings"] if f["code"] == "STALE_SYMBOL_REF")
+            self.assertIn("calculate_invoice_total", sym_finding["message"])
+
+            res_strict = repo_gym.audit_harness(repo, state_dir, check_symbols=True, strict_symbols=True)
+            self.assertFalse(res_strict["passed"])
+
+    def test_eval_parallel_workers_and_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "parrepo"
+            state_dir = pathlib.Path(tmp) / "state"
+            worker_log = pathlib.Path(tmp) / "workers.log"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "src" / "calc.py").write_text("def add(a, b):\n    return 0\n", encoding="utf-8")
+            (repo / "tests" / "test_calc.py").write_text(
+                "import unittest\nfrom src.calc import add\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(add(1,2), 0)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+
+            # Training commit
+            (repo / "src" / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+            (repo / "tests" / "test_calc.py").write_text(
+                "import unittest\nfrom src.calc import add\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(add(2,1), 1)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "feat: subtract helper", "2026-01-02T10:00:00Z")
+
+            # Holdout commit
+            (repo / "src" / "calc.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+            (repo / "tests" / "test_calc.py").write_text(
+                "import unittest\nfrom src.calc import add\nclass T(unittest.TestCase):\n    def test_a(self): self.assertEqual(add(2,3), 5)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "fix: real add", "2026-01-03T10:00:00Z")
+
+            # Mock claude script that solves the task and logs REPO_GYM_WORKER_ID
+            mock_claude = pathlib.Path(tmp) / "mock_claude.py"
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "_ = sys.stdin.read()\n"
+                f"open({str(worker_log)!r}, 'a').write(os.environ.get('REPO_GYM_WORKER_ID', '') + '\\n')\n"
+                "if pathlib.Path('CLAUDE.md').exists():\n"
+                "    pathlib.Path('src/calc.py').write_text('def add(a, b):\\n    return a + b\\n')\n"
+                "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Edit'}]}}))\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':'ok'}))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            repo_gym.main([
+                "mine", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--source", "git", "--holdout-count", "1",
+            ])
+            (repo / "CLAUDE.md").write_text("# Harness\nUse `src/calc.py`.\n", encoding="utf-8")
+
+            rc = repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest tests/test_calc.py",
+                "--claude-cmd", str(mock_claude),
+                "--limit", "1", "--trials", "2", "--workers", "2", "--json",
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["workers"], 2)
+            self.assertEqual(rep["scorecard"]["baseline_trial_passes"], 0)
+            self.assertEqual(rep["scorecard"]["treated_trial_passes"], 2)
+            logged = [ln.strip() for ln in worker_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(logged), 4)
+            self.assertTrue(set(logged).issubset({"1", "2"}))
+
+            # Test --resume skips completed trials and checks fingerprint
+            run_id = rep["run_id"]
+            partial_p = state_dir / "runs" / run_id / "partial.jsonl"
+            lines = partial_p.read_text(encoding="utf-8").splitlines()
+            partial_p.write_text("\n".join(lines[:2]) + "\n", encoding="utf-8")
+            worker_log.write_text("", encoding="utf-8")
+            rc_res = repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest tests/test_calc.py",
+                "--claude-cmd", str(mock_claude),
+                "--limit", "1", "--trials", "2", "--workers", "2",
+                "--resume", run_id, "--json",
+            ])
+            self.assertEqual(rc_res, 0)
+            resumed_logged = [ln.strip() for ln in worker_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(len(resumed_logged), 2)  # Only the 2 remaining trials ran!
+
+            # Mismatched harness fingerprint must return exit code 2 (RESUME_MISMATCH)
+            (repo / "CLAUDE.md").write_text("# Changed Harness\n", encoding="utf-8")
+            rc_mismatch = repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest tests/test_calc.py",
+                "--claude-cmd", str(mock_claude),
+                "--resume", run_id,
+            ])
+            self.assertEqual(rc_mismatch, 2)
+
+    def test_guide_spatio_temporal_navigation_and_holdout_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "guiderepo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / ".claude" / "rules").mkdir(parents=True)
+            (repo / "src" / "invoice.py").write_text("def compute_invoice_tax(x):\n    return x\n", encoding="utf-8")
+            (repo / "src" / "ledger.py").write_text("def post_ledger_entry(x):\n    return x\n", encoding="utf-8")
+            (repo / "tests" / "test_invoice.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n", encoding="utf-8")
+            (repo / ".claude" / "rules" / "billing.md").write_text(
+                "---\npaths:\n  - src/invoice.py\n---\nCheck rounding.\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+
+            # Training bugfix PR touching invoice.py + ledger.py together
+            (repo / "src" / "invoice.py").write_text("def compute_invoice_tax(x):\n    return x * 1.1\n", encoding="utf-8")
+            (repo / "src" / "ledger.py").write_text("def post_ledger_entry(x):\n    return x * 1.1\n", encoding="utf-8")
+            (repo / "tests" / "test_invoice.py").write_text("import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): assert True\n", encoding="utf-8")
+            _commit(repo, "fix: invoice tax rounding bug", "2026-01-02T10:00:00Z")
+
+            # Holdout PR touching secret_holdout.py (must NOT appear in train_graph.json)
+            (repo / "src" / "secret_holdout.py").write_text("def secret_fn():\n    return 99\n", encoding="utf-8")
+            (repo / "tests" / "test_secret.py").write_text("import unittest\nclass S(unittest.TestCase):\n    def test_s(self): assert True\n", encoding="utf-8")
+            _commit(repo, "feat: secret holdout feature", "2026-01-03T10:00:00Z")
+
+            repo_gym.main([
+                "mine", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--source", "git", "--holdout-count", "1",
+            ])
+            graph = json.loads((state_dir / "train_graph.json").read_text(encoding="utf-8"))
+            self.assertNotIn("src/secret_holdout.py", graph["file_touches"])
+            self.assertIn("src/ledger.py", graph["cochange"].get("src/invoice.py", {}))
+
+            guide = repo_gym.build_navigation_guide(repo, state_dir, task="", seed_files=["src/invoice.py"])
+            self.assertTrue(guide["has_train_graph"])
+            ep_files = [e["file"] for e in guide["entrypoints"]]
+            self.assertIn("src/invoice.py", ep_files)
+            nb_files = [n["file"] for n in guide["cochange_neighbors"]]
+            self.assertIn("src/ledger.py", nb_files)
+            self.assertIn(".claude/rules/billing.md", guide["active_rules"])
 
 
 if __name__ == "__main__":
