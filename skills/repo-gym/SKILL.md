@@ -18,6 +18,18 @@ Teach Claude Code how to work in this repository—and **prove with an A/B PR-re
 
 ---
 
+## Zero-Prompt Autonomous Workflow
+
+The user only needs to type `/repo-gym` (or `/repo-gym /path/to/learnings`) — **do not ask them for test commands, flags, worker counts, or timeouts**. Drive all phases automatically:
+
+1. Run `doctor` + `snapshot`, discover and verify the fastest single-file test command (plus `--setup-cmd` / `--teardown-cmd` if deps or test DBs need setup/cleanup).
+2. Auto-size `mine`: use `--days 180 --limit 300` on large active repos, `--limit 80` on smaller repos; pass `--learnings-dir` if the user supplied a folder path.
+3. Author concise `CLAUDE.md` / `.claude/rules/*.md` from `train_digest.md`, include a 1-line tip in `CLAUDE.md` to run `repo-gym guide --task "<summary>"` on unfamiliar subsystems, and pass `audit-harness --strict --strict-symbols` (fixing any stale paths/symbols against `HEAD`).
+4. Run `eval` with `--workers 2` (or `4` when safe without shared DB contention, `1` otherwise), resuming with `--resume latest` if interrupted.
+5. Act on the verdict automatically (keep `IMPROVED`, at most 1 pruning retry on `REGRESSED`/`NEUTRAL`, auto-rollback if still regressed) and present the concise scorecard.
+
+---
+
 ## Phase 0: Doctor, Snapshot & Verified Test Command
 
 1. Run `repo-gym doctor --repo . --json` to inspect `source_mode` (`github` vs `git`), `claude` CLI availability, existing harness files, and language/test hints.
@@ -78,16 +90,6 @@ repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] [--tear
 repo-gym eval --repo . --test-cmd "<verified-cmd>" --resume latest --workers 2 --markdown
 ```
 
----
-
-## Bonus: Spatio-Temporal Task Navigation (`guide`)
-
-Use `repo-gym guide` at the start of any feature or bugfix to locate likely entrypoints, historical co-change neighbors, bugfix hotspots, active `.claude/rules/*.md`, and matching pre-cutoff review lessons:
-
-```bash
-repo-gym guide --repo . --task "<short task description>" --markdown
-```
-
 - Pre-flight validates every holdout task is genuinely **Fail-to-Pass (F2P)** at `base_commit` and passing at `head_commit` before spending Claude turns.
 - Defaults to `--isolation archive` (single-commit snapshot with **zero future git history**), `--setting-sources project,local`, `--strict-mcp-config`, `stdin` prompt delivery (hidden from `ps`), auto-derived `--allowedTools` for your test command, and `stream-json --verbose` turn/tool counting.
 - Pass `--teardown-cmd "<cmd>"` to clean up ephemeral databases/containers created inside each sandbox (`REPO_GYM_SANDBOX_DIR`).
@@ -108,3 +110,13 @@ Present the exact `repo-gym eval` scorecard to the user:
   3. Re-run `repo-gym audit-harness --repo . --strict` and `repo-gym eval ... --markdown`.
   4. If the verdict is **still `REGRESSED`**, run `repo-gym rollback --repo .` to restore the exact pre-run state and report honestly that the harness did not beat baseline.
 - **`INCONCLUSIVE`:** Report clearly why (e.g., 0 validated F2P tasks or 0/N on both arms) and suggest checking `--test-cmd`, `--setup-cmd`, or raising `--max-turns`. Do not claim improvement.
+
+---
+
+## Bonus: Spatio-Temporal Task Navigation (`guide`)
+
+Use `repo-gym guide` at the start of any feature or bugfix to locate likely entrypoints, historical co-change neighbors, bugfix hotspots, active `.claude/rules/*.md`, and matching pre-cutoff review lessons:
+
+```bash
+repo-gym guide --repo . --task "<short task description>" --markdown
+```
