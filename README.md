@@ -25,10 +25,10 @@ flowchart TD
 
 ## What Repo Gym Checks & Produces
 
-1. **Snapshot & Safe Rollback (`snapshot` / `rollback`):** Backs up any pre-existing `CLAUDE.md`, `.claude/rules/`, and `.claude/skills/` under `/tmp/repo-gym/<slug>/backup/` so you can always revert cleanly.
-2. **PR & Review Mining with Chronological Firewall (`mine`):** Pulls merged GitHub PRs + inline review comments via `gh` (with `git log --first-parent` fallback), holds out the newest eligible bug-fix/feature PRs with SHA-256 sealed `.test.patch` files, and excludes everything at or newer than the cutoff from `train_digest.md`. Optionally pass `--learnings-dir <path>` to ingest an external review-bot learnings corpus—automatically scoped to the target repo, stripped of reviewer-meta tags, chronologically firewalled against holdout leakage, and clustered by recurring bug theme into `train_digest.md` + `filtered_learnings_index.md`.
-3. **Anti-Bloat & Leakage Audit (`audit-harness`):** Enforces concise `CLAUDE.md` limits (warns > 120 lines, fails > 150 lines or large ASCII directory trees), validates `.claude/rules/*.md` `paths:` globs match real tracked files, checks `SKILL.md` frontmatter, and catches holdout PR number, commit SHA, or 5-gram diff leakage.
-4. **Isolated A/B PR-Replay Eval (`eval`):** Validates each holdout task is genuinely **Fail-to-Pass (F2P)** before spending agent turns, runs baseline vs. treated in fresh detached `git worktree`s under `/tmp/repo-gym/` with `CLAUDECODE` unset and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`, restores test files before applying the sealed `.test.patch` (anti-cheat), and outputs an honest verdict (`IMPROVED`, `IMPROVED_EFFICIENCY`, `REGRESSED`, `NEUTRAL`, or `INCONCLUSIVE`).
+1. **Snapshot & Safe Rollback (`snapshot` / `rollback`):** Backs up any pre-existing `CLAUDE.md`, `AGENTS.md`, `.claude/rules/`, and `.claude/skills/` under `/tmp/repo-gym/<slug>/backup/` so you can always revert cleanly.
+2. **PR & Review Mining with Chronological Firewall (`mine`):** Pulls merged GitHub PRs + inline review comments via `gh` (with `--since`/`--days` and `git log --first-parent` fallback), stratifies review comments across time while boosting resolved/recurring findings, writes all pre-cutoff comments to `train_review_comments.jsonl`, and seals the newest eligible PRs with SHA-256 `.test.patch` files. Optionally pass `--learnings-dir <path>` to ingest an external review-bot learnings corpus.
+3. **Snapshot-Aware Anti-Bloat & Leakage Audit (`audit-harness`):** Skips unchanged pre-existing files (and checks only added diff lines on modified files) to prevent false-positive leakage errors, checks `CLAUDE.md`/`AGENTS.md` bloat, validates `.claude/rules/*.md` `paths:` globs, checks `SKILL.md` frontmatter, warns if harness paths match `.gitignore` (`HARNESS_GITIGNORED`), and catches holdout PR/SHA/5-gram leakage.
+4. **Truly Isolated A/B PR-Replay Eval (`eval`):** Validates each holdout task is genuinely **Fail-to-Pass (F2P)** before spending agent turns, runs `--trials K` per `(task, arm)` in single-commit `git archive` sandboxes (zero future git history), excludes user `CLAUDE.md`/settings/MCP servers (`--setting-sources project,local --strict-mcp-config`), passes prompts over `stdin`, auto-approves the test runner, counts real `assistant` turns & `tool_use` calls via `stream-json --verbose`, runs optional `--teardown-cmd`, logs live progress + `partial.jsonl`, redacts PR titles by default, and reports exact McNemar `p`-values + 95% Wilson CIs (`IMPROVED`, `TENTATIVE_IMPROVEMENT`, `IMPROVED_EFFICIENCY`, `REGRESSED`, `NEUTRAL`, or `INCONCLUSIVE`).
 5. **Failure Diagnosis (`diagnose`):** Maps failing/regressed tasks to the exact active `.claude/rules/*.md` globs injected during the run for targeted pruning without leaking holdout fixes.
 
 ## Requirements
@@ -67,7 +67,7 @@ repo-gym mine --repo . --source auto --limit 80 --holdout-count 5 --markdown
 # Optional: include filtered, pre-cutoff review-bot learnings
 repo-gym mine --repo . --learnings-dir /path/to/learnings --markdown
 repo-gym audit-harness --repo . --strict --markdown
-repo-gym eval --repo . --test-cmd "pytest {test_files}" --limit 5 --max-turns 25 --markdown
+repo-gym eval --repo . --test-cmd "pytest {test_files}" --limit 5 --trials 3 --max-turns 40 --markdown
 repo-gym diagnose --repo . --markdown
 repo-gym rollback --repo .
 ```

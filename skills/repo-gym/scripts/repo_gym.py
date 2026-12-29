@@ -6,9 +6,12 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime as dt
+import difflib
 import fnmatch
 import hashlib
+import io
 import json
+import math
 import os
 import pathlib
 import re
@@ -17,11 +20,18 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
+
+ROOT_HARNESS_FILES = ("CLAUDE.md", "AGENTS.md")
+CHATTER_RE = re.compile(
+    r"^\s*(?:lgtm|looks good(?: to me)?|thanks(?:!|\.)?|thank you|done|fixed|resolved|addressed|\+1|nit:?|ack|sgtm|ship it|merged)[.!?\s]*$",
+    re.IGNORECASE,
+)
 
 REVIEWER_META_TAGS = frozenset({
     "false-positive",
@@ -212,12 +222,14 @@ def run_cmd(
     env: Optional[Dict[str, str]] = None,
     timeout: Optional[int] = None,
     check: bool = False,
+    input_text: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
     try:
         proc = subprocess.run(
             list(args),
             cwd=str(cwd) if cwd else None,
             env=env,
+            input=input_text,
             capture_output=True,
             text=True,
             timeout=timeout,
@@ -297,7 +309,7 @@ def is_harness_path(rel_path: str) -> bool:
         norm = norm[2:]
     norm = norm.rstrip("/")
     return (
-        norm == "CLAUDE.md"
+        norm in ROOT_HARNESS_FILES
         or norm == ".claude"
         or norm == HARNESS_RULE_GLOB
         or norm == HARNESS_SKILL_GLOB
@@ -309,9 +321,10 @@ def is_harness_path(rel_path: str) -> bool:
 def collect_harness_files(repo: pathlib.Path) -> Dict[str, bytes]:
     """Return mapping of relative POSIX harness path -> raw bytes."""
     found: Dict[str, bytes] = {}
-    claude_md = repo / "CLAUDE.md"
-    if claude_md.is_file():
-        found["CLAUDE.md"] = claude_md.read_bytes()
+    for root_name in ROOT_HARNESS_FILES:
+        root_file = repo / root_name
+        if root_file.is_file():
+            found[root_name] = root_file.read_bytes()
 
     for sub in (HARNESS_RULE_GLOB, HARNESS_SKILL_GLOB):
         base = repo / sub
@@ -322,6 +335,20 @@ def collect_harness_files(repo: pathlib.Path) -> Dict[str, bytes]:
                 rel = p.relative_to(repo).as_posix()
                 found[rel] = p.read_bytes()
     return dict(sorted(found.items()))
+
+
+def check_gitignored_harness_paths(repo: pathlib.Path) -> List[str]:
+    """Return harness paths/directories that are ignored by git."""
+    candidates: List[str] = list(ROOT_HARNESS_FILES) + [HARNESS_RULE_GLOB + "/", HARNESS_SKILL_GLOB + "/"]
+    for rel in sorted(collect_harness_files(repo).keys()):
+        if rel not in candidates:
+            candidates.append(rel)
+    ignored: List[str] = []
+    for rel in candidates:
+        proc = run_cmd(["git", "check-ignore", "-q", rel], cwd=repo)
+        if proc.returncode == 0:
+            ignored.append(rel.rstrip("/"))
+    return ignored
 
 
 def compute_harness_fingerprint(files: Dict[str, bytes]) -> str:
@@ -667,62 +694,168 @@ def _safe_median(values: Sequence[float]) -> Optional[float]:
     return round(float(statistics.median(values)), 2)
 
 
+def exact_mcnemar_p(fixed: int, regressed: int) -> float:
+    """Exact two-sided binomial sign test (McNemar) over discordant pairs."""
+    n = int(fixed) + int(regressed)
+    if n <= 0:
+        return 1.0
+    k_max = max(int(fixed), int(regressed))
+    tail = sum(math.comb(n, k) for k in range(k_max, n + 1)) / float(2 ** n)
+    return round(min(1.0, 2.0 * tail), 4)
+
+
+def wilson_ci(passes: int, total: int, z: float = 1.96) -> Tuple[float, float]:
+    """95% Wilson score confidence interval for a binomial pass rate."""
+    if total <= 0:
+        return (0.0, 0.0)
+    p = float(passes) / float(total)
+    denom = 1.0 + (z * z) / total
+    center = (p + (z * z) / (2.0 * total)) / denom
+    margin = (z / denom) * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * total)) / total)
+    lo = max(0.0, center - margin)
+    hi = min(1.0, center + margin)
+    return (round(lo, 3), round(hi, 3))
+
+
+def derive_default_allowed_tools(test_cmd: str) -> str:
+    """Derive a safe --allowedTools value pre-approving the repo's test runner."""
+    base_tools = "Read,Edit,Write,Glob,Grep"
+    if not (test_cmd or "").strip():
+        return base_tools
+    try:
+        tokens = shlex.split(test_cmd.strip())
+    except ValueError:
+        tokens = test_cmd.strip().split()
+    if not tokens:
+        return base_tools
+    # Skip leading env assignments (FOO=bar)
+    idx = 0
+    while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+        idx += 1
+    if idx >= len(tokens):
+        return base_tools
+    cmd0 = tokens[idx]
+    rest = tokens[idx + 1 :]
+    if cmd0 in {"npx", "bunx", "pnpm", "yarn", "bundle", "mix", "cargo", "go", "make", "npm"} and rest:
+        if cmd0 == "bundle" and rest[0] == "exec" and len(rest) >= 2:
+            prefix = f"{cmd0} {rest[0]} {rest[1]}"
+        else:
+            prefix = f"{cmd0} {rest[0]}"
+    elif cmd0 in {"python", "python3"} and len(rest) >= 2 and rest[0] == "-m":
+        prefix = f"{cmd0} -m {rest[1]}"
+    elif cmd0 in {"pytest", "jest", "vitest", "rspec", "mix"}:
+        prefix = cmd0
+    else:
+        return base_tools
+    return f"{base_tools},Bash({prefix}*)"
+
+
+def _arm_trials_list(arm_dict: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if not arm_dict:
+        return []
+    trials = arm_dict.get("trials")
+    if isinstance(trials, list) and trials:
+        return trials
+    return [arm_dict]
+
+
+def _turn_metric(entry: Dict[str, Any]) -> Optional[float]:
+    val = entry.get("effective_turns")
+    if val is None:
+        val = entry.get("num_turns")
+    return float(val) if val is not None else None
+
+
 def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Compute A/B scorecard and honest verdict from per-task paired results."""
+    """Compute paired A/B scorecard with uncertainty and honest verdicts."""
     validated_count = len(results)
-    baseline_passed = 0
-    treated_passed = 0
-    fixed_by_harness = 0
-    regressed_by_harness = 0
-    both_pass = 0
-    both_fail = 0
+    baseline_task_passed = 0
+    treated_task_passed = 0
+
+    total_paired_trials = 0
+    baseline_trial_passes = 0
+    treated_trial_passes = 0
+    fixed_trials = 0
+    regressed_trials = 0
+    both_pass_trials = 0
+    both_fail_trials = 0
 
     b_turns: List[float] = []
     t_turns: List[float] = []
+    b_tools: List[float] = []
+    t_tools: List[float] = []
     b_durs: List[float] = []
     t_durs: List[float] = []
     b_costs: List[float] = []
     t_costs: List[float] = []
     b_recalls: List[float] = []
     t_recalls: List[float] = []
+    total_cost_usd = 0.0
 
     for r in results:
-        base = r.get("baseline") or {}
-        treat = r.get("treated") or {}
-        bp = bool(base.get("passed"))
-        tp = bool(treat.get("passed"))
-        if bp:
-            baseline_passed += 1
-        if tp:
-            treated_passed += 1
-        if bp and tp:
-            both_pass += 1
-        elif not bp and tp:
-            fixed_by_harness += 1
-        elif bp and not tp:
-            regressed_by_harness += 1
-        else:
-            both_fail += 1
+        base_arm = r.get("baseline") or {}
+        treat_arm = r.get("treated") or {}
+        if base_arm.get("passed"):
+            baseline_task_passed += 1
+        if treat_arm.get("passed"):
+            treated_task_passed += 1
 
-        if base.get("num_turns") is not None:
-            b_turns.append(float(base["num_turns"]))
-        if treat.get("num_turns") is not None:
-            t_turns.append(float(treat["num_turns"]))
-        if base.get("duration_sec") is not None:
-            b_durs.append(float(base["duration_sec"]))
-        if treat.get("duration_sec") is not None:
-            t_durs.append(float(treat["duration_sec"]))
-        if base.get("cost_usd") is not None:
-            b_costs.append(float(base["cost_usd"]))
-        if treat.get("cost_usd") is not None:
-            t_costs.append(float(treat["cost_usd"]))
-        if base.get("file_recall") is not None:
-            b_recalls.append(float(base["file_recall"]))
-        if treat.get("file_recall") is not None:
-            t_recalls.append(float(treat["file_recall"]))
+        b_trials = _arm_trials_list(base_arm if base_arm else None)
+        t_trials = _arm_trials_list(treat_arm if treat_arm else None)
+
+        for bt in b_trials:
+            tm = _turn_metric(bt)
+            if tm is not None:
+                b_turns.append(tm)
+            if bt.get("tool_calls") is not None:
+                b_tools.append(float(bt["tool_calls"]))
+            if bt.get("duration_sec") is not None:
+                b_durs.append(float(bt["duration_sec"]))
+            if bt.get("cost_usd") is not None:
+                c = float(bt["cost_usd"])
+                b_costs.append(c)
+                total_cost_usd += c
+            if bt.get("file_recall") is not None:
+                b_recalls.append(float(bt["file_recall"]))
+
+        for tt in t_trials:
+            tm = _turn_metric(tt)
+            if tm is not None:
+                t_turns.append(tm)
+            if tt.get("tool_calls") is not None:
+                t_tools.append(float(tt["tool_calls"]))
+            if tt.get("duration_sec") is not None:
+                t_durs.append(float(tt["duration_sec"]))
+            if tt.get("cost_usd") is not None:
+                c = float(tt["cost_usd"])
+                t_costs.append(c)
+                total_cost_usd += c
+            if tt.get("file_recall") is not None:
+                t_recalls.append(float(tt["file_recall"]))
+
+        if b_trials and t_trials:
+            pair_count = min(len(b_trials), len(t_trials))
+            for i in range(pair_count):
+                total_paired_trials += 1
+                bp = bool(b_trials[i].get("passed"))
+                tp = bool(t_trials[i].get("passed"))
+                if bp:
+                    baseline_trial_passes += 1
+                if tp:
+                    treated_trial_passes += 1
+                if bp and tp:
+                    both_pass_trials += 1
+                elif not bp and tp:
+                    fixed_trials += 1
+                elif bp and not tp:
+                    regressed_trials += 1
+                else:
+                    both_fail_trials += 1
 
     mean_b_turns = _safe_mean(b_turns)
     mean_t_turns = _safe_mean(t_turns)
+    mean_b_tools = _safe_mean(b_tools)
+    mean_t_tools = _safe_mean(t_tools)
     mean_b_dur = _safe_mean(b_durs)
     mean_t_dur = _safe_mean(t_durs)
 
@@ -730,59 +863,98 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     if mean_b_turns and mean_b_turns > 0 and mean_t_turns is not None:
         turns_reduction_pct = round(((mean_b_turns - mean_t_turns) / mean_b_turns) * 100.0, 1)
 
+    tool_calls_reduction_pct: Optional[float] = None
+    if mean_b_tools and mean_b_tools > 0 and mean_t_tools is not None:
+        tool_calls_reduction_pct = round(((mean_b_tools - mean_t_tools) / mean_b_tools) * 100.0, 1)
+
     dur_reduction_pct: Optional[float] = None
     if mean_b_dur and mean_b_dur > 0 and mean_t_dur is not None:
         dur_reduction_pct = round(((mean_b_dur - mean_t_dur) / mean_b_dur) * 100.0, 1)
 
+    p_val = exact_mcnemar_p(fixed_trials, regressed_trials)
+    b_ci = list(wilson_ci(baseline_trial_passes, total_paired_trials))
+    t_ci = list(wilson_ci(treated_trial_passes, total_paired_trials))
+
+    dur_regressed = dur_reduction_pct is not None and dur_reduction_pct < -5.0
+
     notes: List[str] = []
-    if validated_count == 0 or (baseline_passed == 0 and treated_passed == 0):
+    if total_paired_trials == 0 or (baseline_trial_passes == 0 and treated_trial_passes == 0):
         verdict = "INCONCLUSIVE"
         if validated_count == 0:
             notes.append("No validated F2P holdout tasks ran.")
+        elif total_paired_trials == 0:
+            notes.append("Single-arm run; no paired baseline vs. treated observations.")
         else:
-            notes.append("Both baseline and treated passed 0 tasks; raise --max-turns or check task difficulty/setup.")
-    elif treated_passed < baseline_passed or (regressed_by_harness > 0 and treated_passed <= baseline_passed):
+            notes.append("Both baseline and treated passed 0 paired trials; raise --max-turns or check task difficulty/setup.")
+    elif treated_trial_passes < baseline_trial_passes or (regressed_trials > 0 and treated_trial_passes <= baseline_trial_passes):
         verdict = "REGRESSED"
-        notes.append(f"Harness regressed {regressed_by_harness} task(s) (baseline {baseline_passed} -> treated {treated_passed}).")
-    elif treated_passed > baseline_passed:
-        verdict = "IMPROVED"
-        if regressed_by_harness > 0:
-            notes.append(f"Warning: net gain, but {regressed_by_harness} task(s) regressed.")
+        notes.append(f"Harness regressed {regressed_trials} paired trial(s) (baseline {baseline_trial_passes}/{total_paired_trials} -> treated {treated_trial_passes}/{total_paired_trials}, p={p_val}).")
+    elif treated_trial_passes > baseline_trial_passes:
+        if regressed_trials == 0 and p_val <= 0.10:
+            verdict = "IMPROVED"
+            notes.append(f"Consistent gain with exact McNemar p={p_val} across {total_paired_trials} paired trial(s).")
+        else:
+            verdict = "TENTATIVE_IMPROVEMENT"
+            notes.append(
+                f"Low statistical confidence (fixed={fixed_trials}, regressed={regressed_trials}, exact McNemar p={p_val}). "
+                "Re-run with --trials 3 or more holdout tasks before claiming a robust gain."
+            )
     elif (
-        treated_passed == baseline_passed
-        and treated_passed > 0
-        and regressed_by_harness == 0
+        treated_trial_passes == baseline_trial_passes
+        and treated_trial_passes > 0
+        and regressed_trials == 0
+        and not dur_regressed
         and (
             (turns_reduction_pct is not None and turns_reduction_pct >= 15.0)
+            or (tool_calls_reduction_pct is not None and tool_calls_reduction_pct >= 15.0)
             or (dur_reduction_pct is not None and dur_reduction_pct >= 20.0)
         )
     ):
         verdict = "IMPROVED_EFFICIENCY"
-        notes.append("Equal pass rate with meaningful reduction in turns or duration.")
+        if total_paired_trials < 10:
+            notes.append(f"Equal pass rate with efficiency gain, but small sample ({total_paired_trials} paired trial(s)).")
+        else:
+            notes.append("Equal pass rate with meaningful reduction in turns, tool calls, or duration.")
     else:
         verdict = "NEUTRAL"
-        notes.append("No meaningful pass-rate or efficiency change detected.")
+        if dur_regressed and (
+            (turns_reduction_pct is not None and turns_reduction_pct >= 15.0)
+            or (tool_calls_reduction_pct is not None and tool_calls_reduction_pct >= 15.0)
+        ):
+            notes.append("Fewer turns/tool calls did not count as IMPROVED_EFFICIENCY because duration got >5% slower.")
+        else:
+            notes.append("No statistically meaningful pass-rate or efficiency change detected.")
 
     return {
         "verdict": verdict,
         "notes": notes,
         "validated_count": validated_count,
-        "baseline_passed": baseline_passed,
-        "treated_passed": treated_passed,
-        "fixed_by_harness": fixed_by_harness,
-        "regressed_by_harness": regressed_by_harness,
-        "both_pass": both_pass,
-        "both_fail": both_fail,
+        "total_paired_trials": total_paired_trials,
+        "baseline_passed": baseline_task_passed,
+        "treated_passed": treated_task_passed,
+        "baseline_trial_passes": baseline_trial_passes,
+        "treated_trial_passes": treated_trial_passes,
+        "fixed_by_harness": fixed_trials,
+        "regressed_by_harness": regressed_trials,
+        "both_pass": both_pass_trials,
+        "both_fail": both_fail_trials,
+        "mcnemar_p": p_val,
+        "baseline_ci_95": b_ci,
+        "treated_ci_95": t_ci,
         "mean_baseline_turns": mean_b_turns,
         "mean_treated_turns": mean_t_turns,
         "median_baseline_turns": _safe_median(b_turns),
         "median_treated_turns": _safe_median(t_turns),
         "turns_reduction_pct": turns_reduction_pct,
+        "mean_baseline_tool_calls": mean_b_tools,
+        "mean_treated_tool_calls": mean_t_tools,
+        "tool_calls_reduction_pct": tool_calls_reduction_pct,
         "mean_baseline_duration_sec": mean_b_dur,
         "mean_treated_duration_sec": mean_t_dur,
         "duration_reduction_pct": dur_reduction_pct,
         "mean_baseline_cost_usd": _safe_mean(b_costs),
         "mean_treated_cost_usd": _safe_mean(t_costs),
+        "total_cost_usd": round(total_cost_usd, 4),
         "mean_baseline_file_recall": _safe_mean(b_recalls),
         "mean_treated_file_recall": _safe_mean(t_recalls),
     }
@@ -846,6 +1018,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     source_mode = "github" if (gh_installed and gh_authed and gh_repo is not None) else "git"
     harness_files = sorted(collect_harness_files(repo).keys())
+    gitignored_harness = check_gitignored_harness_paths(repo) if is_git_repo else []
     hints = detect_tooling_hints(repo)
 
     payload = {
@@ -864,6 +1037,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "claude_version": claude_proc.stdout.strip() if claude_ok else None,
         "claudecode_env_set": bool(os.environ.get("CLAUDECODE")),
         "existing_harness_files": harness_files,
+        "gitignored_harness_paths": gitignored_harness,
         "languages": hints["languages"],
         "test_hints": hints["test_hints"],
     }
@@ -880,6 +1054,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  Source mode: {source_mode}")
         print(f"  Claude CLI:  {payload['claude_version'] if claude_ok else 'missing'}")
         print(f"  Harness:     {len(harness_files)} existing file(s)")
+        if gitignored_harness:
+            print(f"  WARNING:     gitignored harness path(s): {', '.join(gitignored_harness)}")
         if hints["test_hints"]:
             print(f"  Test hints:  {', '.join(hints['test_hints'])}")
     return 0 if git_ok and is_git_repo else 1
@@ -995,12 +1171,17 @@ def cmd_rollback(args: argparse.Namespace) -> int:
 # Subcommand: mine
 # ---------------------------------------------------------------------------
 
-def _mine_github_prs(repo: pathlib.Path, owner: str, name: str, limit: int) -> List[Dict[str, Any]]:
-    list_proc = run_cmd(
-        ["gh", "pr", "list", "--state", "merged", "--limit", str(limit), "--json", "number"],
-        cwd=repo,
-        timeout=60,
-    )
+def _mine_github_prs(
+    repo: pathlib.Path,
+    owner: str,
+    name: str,
+    limit: int,
+    since_date: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    list_args = ["gh", "pr", "list", "--state", "merged", "--limit", str(limit), "--json", "number"]
+    if since_date:
+        list_args.extend(["--search", f"merged:>={since_date}"])
+    list_proc = run_cmd(list_args, cwd=repo, timeout=90)
     if list_proc.returncode != 0:
         raise RepoGymError(f"gh pr list failed: {list_proc.stderr.strip()}", code="GH_FAILED")
 
@@ -1022,7 +1203,7 @@ def _mine_github_prs(repo: pathlib.Path, owner: str, name: str, limit: int) -> L
                 " baseRefOid"
                 " files(first: 100) { nodes { path } }"
                 " comments(first: 30) { nodes { body author { login } } }"
-                " reviewThreads(first: 40) { nodes { path comments(first: 10) { nodes { body author { login } } } } }"
+                " reviewThreads(first: 40) { nodes { path isResolved comments(first: 10) { nodes { body author { login } } } } }"
                 " }"
             )
         query = f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{ {' '.join(aliases)} }} }}"
@@ -1039,7 +1220,6 @@ def _mine_github_prs(repo: pathlib.Path, owner: str, name: str, limit: int) -> L
             merge_oid = (pr.get("mergeCommit") or {}).get("oid") or ""
             head_commit = merge_oid if git_commit_exists(repo, merge_oid) else ""
             if not head_commit:
-                # Fallback: search local git log for squash commit referencing (#num)
                 find_proc = run_cmd(
                     ["git", "log", "--first-parent", "-n", "1", f"--grep=(#{num})", "--format=%H"],
                     cwd=repo,
@@ -1053,14 +1233,20 @@ def _mine_github_prs(repo: pathlib.Path, owner: str, name: str, limit: int) -> L
                     base_commit = candidate_base
 
             files = [n["path"] for n in ((pr.get("files") or {}).get("nodes") or []) if n and n.get("path")]
-            review_comments: List[Dict[str, str]] = []
+            review_comments: List[Dict[str, Any]] = []
             for thread in ((pr.get("reviewThreads") or {}).get("nodes") or []):
                 tpath = (thread or {}).get("path") or ""
+                is_resolved = bool((thread or {}).get("isResolved", False))
                 for c in ((thread or {}).get("comments") or {}).get("nodes") or []:
                     body = (c or {}).get("body") or ""
                     c_author = ((c or {}).get("author") or {}).get("login") or ""
                     if body.strip() and c_author.lower() not in BOT_AUTHORS:
-                        review_comments.append({"path": tpath, "author": c_author, "body": body.strip()})
+                        review_comments.append({
+                            "path": tpath,
+                            "author": c_author,
+                            "is_resolved": is_resolved,
+                            "body": body.strip(),
+                        })
             issue_comments: List[Dict[str, str]] = []
             for c in ((pr.get("comments") or {}).get("nodes") or []):
                 body = (c or {}).get("body") or ""
@@ -1089,16 +1275,15 @@ def _mine_github_prs(repo: pathlib.Path, owner: str, name: str, limit: int) -> L
     return items
 
 
-def _mine_git_commits(repo: pathlib.Path, limit: int) -> List[Dict[str, Any]]:
+def _mine_git_commits(repo: pathlib.Path, limit: int, since_date: Optional[str] = None) -> List[Dict[str, Any]]:
     sep_rec = "\x1e"
     sep_fld = "\x1f"
     fmt = f"{sep_rec}%H{sep_fld}%P{sep_fld}%aI{sep_fld}%an{sep_fld}%s{sep_fld}%b{sep_fld}"
-    proc = run_cmd(
-        ["git", "log", "--first-parent", "-n", str(limit), f"--format={fmt}", "--numstat"],
-        cwd=repo,
-        timeout=60,
-        check=True,
-    )
+    git_args = ["git", "log", "--first-parent", "-n", str(limit)]
+    if since_date:
+        git_args.append(f"--since={since_date}")
+    git_args.extend([f"--format={fmt}", "--numstat"])
+    proc = run_cmd(git_args, cwd=repo, timeout=60, check=True)
     items: List[Dict[str, Any]] = []
     for raw_rec in proc.stdout.split(sep_rec):
         if not raw_rec.strip():
@@ -1485,6 +1670,100 @@ def build_filtered_learnings_index(learnings_result: Dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def select_representative_review_comments(
+    comments: Sequence[Dict[str, Any]],
+    max_per_subsystem: int = 15,
+) -> List[Dict[str, Any]]:
+    """Filter chatter, boost resolved/recurring findings, and stratify across time."""
+    filtered: List[Dict[str, Any]] = []
+    for c in comments:
+        body = " ".join(str(c.get("body") or "").split())
+        if len(body) < 20 or CHATTER_RE.match(body):
+            continue
+        tokens = {t.lower() for t in WORD_TOKEN_RE.findall(body) if len(t) >= 4 and t.lower() not in STOP_TOKENS}
+        filtered.append({
+            **c,
+            "compact": body if len(body) <= 260 else body[:257].rstrip() + "...",
+            "_tokens": tokens,
+            "_ts": float(c.get("timestamp_epoch") or 0.0),
+        })
+
+    if not filtered:
+        return []
+
+    # Estimate recurrence across distinct PRs within the subsystem using shared rare tokens
+    token_prs: Dict[str, Set[str]] = collections.defaultdict(set)
+    for c in filtered:
+        cid = str(c.get("id") or "")
+        for tok in c["_tokens"]:
+            token_prs[tok].add(cid)
+
+    for c in filtered:
+        cid = str(c.get("id") or "")
+        # Count distinct other PRs sharing >= 2 non-trivial tokens (or max single-token recurrence capped)
+        shared_prs: Dict[str, int] = collections.Counter()
+        for tok in c["_tokens"]:
+            prs = token_prs[tok]
+            if 2 <= len(prs) <= max(2, len(filtered)):
+                for other_id in prs:
+                    if other_id != cid:
+                        shared_prs[other_id] += 1
+        recurring_peers = sum(1 for _pid, cnt in shared_prs.items() if cnt >= 2)
+        c["recurrence_count"] = recurring_peers + 1 if recurring_peers > 0 else 1
+        c["_score"] = (
+            (3 if c.get("is_resolved") else 0)
+            + min(recurring_peers, 5) * 2
+            + (1 if len(c["compact"]) >= 60 else 0)
+        )
+
+    # Stratify into up to 4 chronological buckets
+    timestamps = [c["_ts"] for c in filtered if c["_ts"] > 0]
+    if timestamps and len(filtered) > max_per_subsystem:
+        t_min, t_max = min(timestamps), max(timestamps)
+        span = t_max - t_min
+    else:
+        t_min, t_max, span = 0.0, 0.0, 0.0
+
+    num_buckets = 4 if span > 0 else 1
+    buckets: List[List[Dict[str, Any]]] = [[] for _ in range(num_buckets)]
+    for c in filtered:
+        if num_buckets == 1 or c["_ts"] <= 0:
+            buckets[0].append(c)
+        else:
+            b_idx = int(((c["_ts"] - t_min) / span) * num_buckets)
+            b_idx = max(0, min(num_buckets - 1, b_idx))
+            buckets[b_idx].append(c)
+
+    for b in buckets:
+        b.sort(key=lambda x: (-int(x["_score"]), -float(x["_ts"]), str(x.get("id") or "")))
+
+    # Round-robin across buckets, covering newest AND oldest ends first
+    selected: List[Dict[str, Any]] = []
+    if num_buckets == 4:
+        bucket_order = [3, 0, 2, 1]
+    else:
+        bucket_order = list(range(num_buckets - 1, -1, -1))
+    cursors = [0] * num_buckets
+    while len(selected) < max_per_subsystem:
+        added = False
+        for bi in bucket_order:
+            if len(selected) >= max_per_subsystem:
+                break
+            pos = cursors[bi]
+            if pos < len(buckets[bi]):
+                item = dict(buckets[bi][pos])
+                item.pop("_tokens", None)
+                item.pop("_ts", None)
+                item.pop("_score", None)
+                selected.append(item)
+                cursors[bi] = pos + 1
+                added = True
+        if not added:
+            break
+
+    return selected
+
+
 def build_train_digest(
     repo: pathlib.Path,
     train_items: Sequence[Dict[str, Any]],
@@ -1492,11 +1771,12 @@ def build_train_digest(
     cutoff_ts: float,
     source_used: str,
     learnings_result: Optional[Dict[str, Any]] = None,
+    max_review_comments_per_subsystem: int = 15,
 ) -> str:
     hints = detect_tooling_hints(repo)
     existing_harness = sorted(collect_harness_files(repo).keys())
 
-    review_by_subsystem: Dict[str, List[Tuple[str, str, str]]] = collections.defaultdict(list)
+    review_by_subsystem: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
     bugfix_files: collections.Counter[str] = collections.Counter()
     bugfix_subsystems: collections.Counter[str] = collections.Counter()
     bugfix_examples: List[Tuple[str, str, List[str]]] = []
@@ -1506,6 +1786,7 @@ def build_train_digest(
     for item in train_items:
         title = str(item.get("title", "")).strip()
         item_id = str(item.get("id", ""))
+        item_ts = float(item.get("timestamp_epoch") or 0.0)
         files = [f for f in item.get("files", []) if not is_harness_path(f)]
 
         if REVERT_RE.search(title):
@@ -1527,14 +1808,18 @@ def build_train_digest(
                     cochange_pairs[(subsystems[i], subsystems[j])] += 1
 
         for rc in item.get("review_comments", []):
-            body = rc.get("body", "").strip()
+            body = str(rc.get("body") or "").strip()
             if len(body) < 15:
                 continue
-            compact = " ".join(body.split())
-            if len(compact) > 260:
-                compact = compact[:260] + "..."
             sub = subsystem_for_path(rc.get("path", "") or "")
-            review_by_subsystem[sub].append((item_id, rc.get("path", ""), compact))
+            review_by_subsystem[sub].append({
+                "id": item_id,
+                "path": rc.get("path", "") or "",
+                "author": rc.get("author", "") or "",
+                "is_resolved": bool(rc.get("is_resolved", False)),
+                "timestamp_epoch": item_ts,
+                "body": body,
+            })
 
     cutoff_iso = (
         dt.datetime.fromtimestamp(cutoff_ts, tz=dt.timezone.utc).isoformat()
@@ -1559,10 +1844,19 @@ def build_train_digest(
 
     if review_by_subsystem:
         for sub, comments in sorted(review_by_subsystem.items(), key=lambda kv: -len(kv[1]))[:12]:
-            lines.append(f"\n### `{sub}` ({len(comments)} comment(s))")
-            for item_id, path, compact in comments[:10]:
-                loc = f"`{path}`" if path else "(general)"
-                lines.append(f"- `{item_id}` {loc}: {compact}")
+            picked = select_representative_review_comments(comments, max_per_subsystem=max_review_comments_per_subsystem)
+            if not picked:
+                continue
+            lines.append(f"\n### `{sub}` ({len(picked)} shown / {len(comments)} total)")
+            for c in picked:
+                loc = f"`{c['path']}`" if c["path"] else "(general)"
+                badges: List[str] = []
+                if c.get("recurrence_count", 1) > 1:
+                    badges.append(f"[~{c['recurrence_count']} PRs]")
+                if c.get("is_resolved"):
+                    badges.append("[resolved]")
+                badge_str = f" {' '.join(badges)}" if badges else ""
+                lines.append(f"- `{c['id']}` {loc}{badge_str}: {c['compact']}")
     else:
         lines.append("- No inline PR review comments found (git-only history or unreviewed PRs).")
 
@@ -1645,6 +1939,11 @@ def cmd_mine(args: argparse.Namespace) -> int:
     holdout_dir = state_dir / "holdout"
     holdout_dir.mkdir(parents=True, exist_ok=True)
 
+    since_date: Optional[str] = getattr(args, "since", None)
+    if not since_date and getattr(args, "days", None):
+        days = max(1, int(args.days))
+        since_date = (dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=days)).isoformat()
+
     source_req = args.source
     source_used = "git"
     items: List[Dict[str, Any]] = []
@@ -1658,7 +1957,7 @@ def cmd_mine(args: argparse.Namespace) -> int:
         )
         if gh_ok and gh_repo is not None:
             try:
-                items = _mine_github_prs(repo, gh_repo[0], gh_repo[1], limit=args.limit)
+                items = _mine_github_prs(repo, gh_repo[0], gh_repo[1], limit=args.limit, since_date=since_date)
                 source_used = "github"
             except RepoGymError as exc:
                 if source_req == "github":
@@ -1668,7 +1967,7 @@ def cmd_mine(args: argparse.Namespace) -> int:
             raise RepoGymError("GitHub source requested, but gh CLI auth or GitHub remote is unavailable.", code="GH_UNAVAILABLE")
 
     if not items:
-        items = _mine_git_commits(repo, limit=args.limit)
+        items = _mine_git_commits(repo, limit=args.limit, since_date=since_date)
         source_used = "git"
 
     holdout_raw, train_items, cutoff_ts = select_holdout_and_train(
@@ -1758,6 +2057,29 @@ def cmd_mine(args: argparse.Namespace) -> int:
         filtered_index_path = state_dir / "filtered_learnings_index.md"
         filtered_index_path.write_text(build_filtered_learnings_index(learnings_result), encoding="utf-8")
 
+    # Export all strictly pre-cutoff review comments for subagent sampling
+    comments_jsonl_path = state_dir / "train_review_comments.jsonl"
+    review_comment_count = 0
+    with comments_jsonl_path.open("w", encoding="utf-8") as fh:
+        for item in train_items:
+            item_id = str(item.get("id", ""))
+            item_ts = str(item.get("timestamp", ""))
+            for rc in item.get("review_comments", []):
+                body = str(rc.get("body") or "").strip()
+                if not body:
+                    continue
+                row = {
+                    "id": item_id,
+                    "timestamp": item_ts,
+                    "subsystem": subsystem_for_path(rc.get("path", "") or ""),
+                    "path": rc.get("path", "") or "",
+                    "author": rc.get("author", "") or "",
+                    "is_resolved": bool(rc.get("is_resolved", False)),
+                    "body": body,
+                }
+                fh.write(json.dumps(row) + "\n")
+                review_comment_count += 1
+
     digest_md = build_train_digest(
         repo,
         train_items,
@@ -1765,6 +2087,7 @@ def cmd_mine(args: argparse.Namespace) -> int:
         cutoff_ts,
         source_used,
         learnings_result=learnings_result,
+        max_review_comments_per_subsystem=int(getattr(args, "max_review_comments", 15)),
     )
     digest_path = state_dir / "train_digest.md"
     digest_path.write_text(digest_md, encoding="utf-8")
@@ -1773,6 +2096,8 @@ def cmd_mine(args: argparse.Namespace) -> int:
         "source": source_used,
         "state_dir": str(state_dir),
         "train_digest_path": str(digest_path),
+        "train_review_comments_path": str(comments_jsonl_path),
+        "train_review_comment_count": review_comment_count,
         "holdout_manifest_path": str(state_dir / "holdout.json"),
         "total_mined": len(items),
         "train_count": len(train_items),
@@ -1809,33 +2134,62 @@ def cmd_mine(args: argparse.Namespace) -> int:
 # Subcommand: audit-harness
 # ---------------------------------------------------------------------------
 
+def _added_lines_diff(old_text: str, new_text: str) -> str:
+    """Return only added lines comparing snapshot text to candidate text."""
+    diff = difflib.unified_diff(old_text.splitlines(), new_text.splitlines(), n=0)
+    added: List[str] = []
+    for line in diff:
+        if line.startswith("+") and not line.startswith("+++"):
+            added.append(line[1:])
+    return "\n".join(added)
+
+
 def audit_harness(
     repo: pathlib.Path,
     state_dir: pathlib.Path,
     max_claude_md_lines: int = 150,
 ) -> Dict[str, Any]:
     files = collect_harness_files(repo)
+    backup_files = _load_backup_harness(state_dir)
     tracked = git_tracked_files(repo)
     findings: List[Dict[str, str]] = []
+    unchanged_files: List[str] = []
 
     def add(severity: str, code: str, path: str, message: str) -> None:
         findings.append({"severity": severity, "code": code, "path": path, "message": message})
 
-    # 1. CLAUDE.md bloat check
-    if "CLAUDE.md" in files:
-        text = files["CLAUDE.md"].decode("utf-8", errors="replace")
+    for rel, raw in files.items():
+        if rel in backup_files and backup_files[rel] == raw:
+            unchanged_files.append(rel)
+
+    # 0. Warn on gitignored harness paths
+    for ignored_rel in check_gitignored_harness_paths(repo):
+        add(
+            "WARN",
+            "HARNESS_GITIGNORED",
+            ignored_rel,
+            f"`{ignored_rel}` matches .gitignore; commit or unignore it if you want teammates/CI to receive harness updates.",
+        )
+
+    # 1. CLAUDE.md / AGENTS.md bloat check (skip unchanged snapshot files)
+    for root_name in ROOT_HARNESS_FILES:
+        if root_name not in files or root_name in unchanged_files:
+            continue
+        text = files[root_name].decode("utf-8", errors="replace")
         line_count = len(text.splitlines())
         if line_count > max_claude_md_lines:
-            add("ERROR", "CLAUDE_MD_BLOAT", "CLAUDE.md", f"CLAUDE.md has {line_count} lines (max {max_claude_md_lines}). Move subsystem details to .claude/rules/.")
+            add("ERROR", "CLAUDE_MD_BLOAT", root_name, f"{root_name} has {line_count} lines (max {max_claude_md_lines}). Move subsystem details to .claude/rules/.")
         elif line_count > 120:
-            add("WARN", "CLAUDE_MD_BLOAT", "CLAUDE.md", f"CLAUDE.md has {line_count} lines (>120 warning threshold). Consider trimming.")
+            add("WARN", "CLAUDE_MD_BLOAT", root_name, f"{root_name} has {line_count} lines (>120 warning threshold). Consider trimming.")
         tree_lines = sum(1 for ln in text.splitlines() if TREE_LINE_RE.search(ln))
         if tree_lines > 15:
-            add("ERROR", "CLAUDE_MD_BLOAT", "CLAUDE.md", f"CLAUDE.md contains {tree_lines} directory-tree dump lines (>15). Keep only non-obvious architecture notes.")
+            add("ERROR", "CLAUDE_MD_BLOAT", root_name, f"{root_name} contains {tree_lines} directory-tree dump lines (>15). Keep only non-obvious architecture notes.")
 
     # 2. Rule frontmatter & dead glob check
     for rel, raw in files.items():
         if rel.startswith(HARNESS_RULE_GLOB + "/") and rel.endswith(".md"):
+            if rel in unchanged_files:
+                continue
             text = raw.decode("utf-8", errors="replace")
             fm, _body, err = parse_simple_frontmatter(text)
             if err:
@@ -1857,6 +2211,8 @@ def audit_harness(
     # 3. Skill frontmatter check
     for rel, raw in files.items():
         if rel.startswith(HARNESS_SKILL_GLOB + "/") and rel.endswith("/SKILL.md"):
+            if rel in unchanged_files:
+                continue
             text = raw.decode("utf-8", errors="replace")
             fm, _body, err = parse_simple_frontmatter(text)
             if err:
@@ -1870,7 +2226,7 @@ def audit_harness(
             if not str(fm.get("description", "")).strip():
                 add("ERROR", "SKILL_FRONTMATTER", rel, "SKILL.md frontmatter missing 'description'.")
 
-    # 4. Holdout leakage check
+    # 4. Holdout leakage check (diff-aware against snapshot: only scan new/changed text)
     holdout_path = state_dir / "holdout.json"
     if holdout_path.is_file():
         holdout = read_json(holdout_path)
@@ -1882,18 +2238,27 @@ def audit_harness(
             holdout_ngrams = set(task.get("leak_ngrams") or [])
 
             for rel, raw in files.items():
-                text = raw.decode("utf-8", errors="replace")
+                if rel in unchanged_files:
+                    continue
+                new_text = raw.decode("utf-8", errors="replace")
+                if rel in backup_files:
+                    old_text = backup_files[rel].decode("utf-8", errors="replace")
+                    scan_text = _added_lines_diff(old_text, new_text)
+                else:
+                    scan_text = new_text
+                if not scan_text.strip():
+                    continue
                 if pr_num is not None:
                     pr_pat = re.compile(rf"(?:#{pr_num}\b|\bPR\s+{pr_num}\b)", re.IGNORECASE)
-                    if pr_pat.search(text):
+                    if pr_pat.search(scan_text):
                         add("ERROR", "HOLDOUT_LEAKAGE", rel, f"References holdout PR #{pr_num} ({task_id}).")
                 for sha_label, sha_val in (("head", head_sha), ("base", base_sha)):
                     if len(sha_val) >= 7:
                         prefix = sha_val[:7]
-                        if re.search(rf"\b{re.escape(prefix)}[0-9a-f]*\b", text, re.IGNORECASE):
+                        if re.search(rf"\b{re.escape(prefix)}[0-9a-f]*\b", scan_text, re.IGNORECASE):
                             add("ERROR", "HOLDOUT_LEAKAGE", rel, f"References holdout {sha_label} commit SHA {prefix} ({task_id}).")
                 if holdout_ngrams:
-                    harness_ngrams = extract_word_ngrams(text, n=5)
+                    harness_ngrams = extract_word_ngrams(scan_text, n=5)
                     overlap = sorted(harness_ngrams & holdout_ngrams)
                     if overlap:
                         add("ERROR", "HOLDOUT_LEAKAGE", rel, f"5-gram overlap with holdout task {task_id}: '{overlap[0]}'.")
@@ -1904,6 +2269,7 @@ def audit_harness(
     result = {
         "repo": str(repo),
         "harness_files": sorted(files.keys()),
+        "unchanged_files": sorted(unchanged_files),
         "harness_fingerprint": fingerprint,
         "error_count": len(errors),
         "warning_count": len(warnings),
@@ -1958,9 +2324,10 @@ def _load_backup_harness(state_dir: pathlib.Path) -> Dict[str, bytes]:
 
 
 def _clear_harness_from_worktree(worktree: pathlib.Path) -> None:
-    claude_md = worktree / "CLAUDE.md"
-    if claude_md.is_file():
-        claude_md.unlink()
+    for root_name in ROOT_HARNESS_FILES:
+        root_file = worktree / root_name
+        if root_file.is_file():
+            root_file.unlink()
     for sub in (HARNESS_RULE_GLOB, HARNESS_SKILL_GLOB):
         d = worktree / sub
         if d.is_dir():
@@ -1978,20 +2345,71 @@ def _overlay_harness(worktree: pathlib.Path, files: Dict[str, bytes]) -> Set[str
     return written
 
 
-def _create_worktree(repo: pathlib.Path, wt_path: pathlib.Path, rev: str) -> None:
-    if wt_path.exists():
-        run_cmd(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo)
-        if wt_path.exists():
-            shutil.rmtree(wt_path, ignore_errors=True)
-    wt_path.parent.mkdir(parents=True, exist_ok=True)
-    run_cmd(["git", "worktree", "add", "--detach", str(wt_path), rev], cwd=repo, check=True)
+def _create_sandbox(repo: pathlib.Path, sandbox_path: pathlib.Path, rev: str, isolation: str = "archive") -> None:
+    if sandbox_path.exists():
+        run_cmd(["git", "worktree", "remove", "--force", str(sandbox_path)], cwd=repo)
+        if sandbox_path.exists():
+            shutil.rmtree(sandbox_path, ignore_errors=True)
+    sandbox_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if isolation == "worktree":
+        run_cmd(["git", "worktree", "add", "--detach", str(sandbox_path), rev], cwd=repo, check=True)
+        return
+
+    # Archive isolation: extract snapshot with zero future commits in .git
+    sandbox_path.mkdir(parents=True, exist_ok=True)
+    arch_proc = subprocess.run(
+        ["git", "archive", "--format=tar", rev],
+        cwd=str(repo),
+        capture_output=True,
+    )
+    if arch_proc.returncode != 0:
+        raise RepoGymError(
+            f"git archive failed for {rev}: {arch_proc.stderr.decode('utf-8', errors='replace').strip()}",
+            code="ARCHIVE_FAILED",
+        )
+    with tarfile.open(fileobj=io.BytesIO(arch_proc.stdout), mode="r:") as tf:
+        tf.extractall(path=str(sandbox_path))
+
+    # Initialize a clean single-commit repo so git status/diff/checkout work without future history
+    run_cmd(["git", "init", "-b", "base"], cwd=sandbox_path, check=True)
+    run_cmd(["git", "config", "user.name", "repo-gym"], cwd=sandbox_path, check=True)
+    run_cmd(["git", "config", "user.email", "repo-gym@local"], cwd=sandbox_path, check=True)
+    run_cmd(["git", "add", "-A"], cwd=sandbox_path, check=True)
+    run_cmd(["git", "commit", "-q", "-m", "base snapshot"], cwd=sandbox_path, check=True)
 
 
-def _remove_worktree(repo: pathlib.Path, wt_path: pathlib.Path) -> None:
-    run_cmd(["git", "worktree", "remove", "--force", str(wt_path)], cwd=repo)
-    if wt_path.exists():
-        shutil.rmtree(wt_path, ignore_errors=True)
-    run_cmd(["git", "worktree", "prune"], cwd=repo)
+def _remove_sandbox(repo: pathlib.Path, sandbox_path: pathlib.Path, isolation: str = "archive") -> None:
+    if isolation == "worktree":
+        run_cmd(["git", "worktree", "remove", "--force", str(sandbox_path)], cwd=repo)
+        if sandbox_path.exists():
+            shutil.rmtree(sandbox_path, ignore_errors=True)
+        run_cmd(["git", "worktree", "prune"], cwd=repo)
+    else:
+        if sandbox_path.exists():
+            shutil.rmtree(sandbox_path, ignore_errors=True)
+
+
+def _run_teardown(
+    teardown_cmd: Optional[str],
+    sandbox_path: pathlib.Path,
+    timeout: int,
+    task_label: str = "",
+    arm_name: str = "",
+    trial_idx: int = 0,
+) -> None:
+    if not teardown_cmd or not sandbox_path.exists():
+        return
+    env = dict(os.environ)
+    env["REPO_GYM_SANDBOX_DIR"] = str(sandbox_path)
+    env["REPO_GYM_TASK_INDEX"] = task_label
+    env["REPO_GYM_ARM"] = arm_name
+    env["REPO_GYM_TRIAL"] = str(trial_idx)
+    try:
+        run_shell(teardown_cmd, cwd=sandbox_path, env=env, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"warning: teardown_cmd failed ({task_label}/{arm_name}/t{trial_idx}): {exc}\n")
+        sys.stderr.flush()
 
 
 def _format_test_cmd(template: str, test_files: Sequence[str]) -> str:
@@ -2001,24 +2419,28 @@ def _format_test_cmd(template: str, test_files: Sequence[str]) -> str:
     return template.replace("{test_files}", quoted)
 
 
-def _restore_test_files(worktree: pathlib.Path, task: Dict[str, Any]) -> None:
-    base_commit = task["base_commit"]
+def _restore_test_files(sandbox: pathlib.Path, task: Dict[str, Any]) -> None:
     exist_map = task.get("test_files_exist_at_base") or {}
     for tf in task.get("test_files", []):
         existed = exist_map.get(tf)
         if existed is None:
-            existed = git_file_exists_at(worktree, base_commit, tf)
-        target = worktree / tf
+            existed = git_file_exists_at(sandbox, "HEAD", tf)
+        target = sandbox / tf
         if existed:
-            run_cmd(["git", "checkout", base_commit, "--", tf], cwd=worktree)
+            run_cmd(["git", "checkout", "HEAD", "--", tf], cwd=sandbox)
         else:
             if target.is_file():
                 target.unlink()
 
 
-def _parse_agent_json(stdout: str) -> Dict[str, Any]:
+def _parse_agent_output(stdout: str) -> Dict[str, Any]:
+    """Parse Claude CLI stream-json (NDJSON) or single-object JSON output accurately."""
     parsed: Dict[str, Any] = {
         "num_turns": None,
+        "reported_num_turns": None,
+        "assistant_turns": 0,
+        "effective_turns": None,
+        "tool_calls": 0,
         "cost_usd": None,
         "duration_ms": None,
         "usage": None,
@@ -2028,27 +2450,73 @@ def _parse_agent_json(stdout: str) -> Dict[str, Any]:
     text = (stdout or "").strip()
     if not text:
         return parsed
-    data: Any = None
+
+    events: List[Dict[str, Any]] = []
+    # First try single JSON object
     try:
-        data = json.loads(text)
+        whole = json.loads(text)
+        if isinstance(whole, dict):
+            events.append(whole)
     except ValueError:
-        for line in reversed(text.splitlines()):
-            line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
-                try:
-                    data = json.loads(line)
-                    break
-                except ValueError:
-                    continue
-    if not isinstance(data, dict):
+        for line in text.splitlines():
+            s = line.strip()
+            if not s or not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                events.append(obj)
+
+    if not events:
         parsed["result_text"] = text[:1000]
         return parsed
-    parsed["num_turns"] = data.get("num_turns")
-    parsed["cost_usd"] = data.get("total_cost_usd") if data.get("total_cost_usd") is not None else data.get("cost_usd")
-    parsed["duration_ms"] = data.get("duration_ms")
-    parsed["usage"] = data.get("usage")
-    parsed["is_error"] = bool(data.get("is_error", False))
-    parsed["result_text"] = str(data.get("result") or "")[:1000]
+
+    result_obj: Optional[Dict[str, Any]] = None
+    assistant_turns = 0
+    tool_calls = 0
+
+    for ev in events:
+        ev_type = str(ev.get("type") or "").lower()
+        if ev_type == "assistant":
+            assistant_turns += 1
+            msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+            content = msg.get("content") if isinstance(msg.get("content"), list) else ev.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                        tool_calls += 1
+        elif ev_type == "result":
+            result_obj = ev
+
+    if result_obj is None and len(events) == 1:
+        result_obj = events[0]
+
+    reported_turns: Optional[int] = None
+    if result_obj is not None:
+        raw_turns = result_obj.get("num_turns")
+        if isinstance(raw_turns, (int, float)):
+            reported_turns = int(raw_turns)
+        parsed["cost_usd"] = (
+            result_obj.get("total_cost_usd")
+            if result_obj.get("total_cost_usd") is not None
+            else result_obj.get("cost_usd")
+        )
+        parsed["duration_ms"] = result_obj.get("duration_ms")
+        parsed["usage"] = result_obj.get("usage")
+        parsed["is_error"] = bool(result_obj.get("is_error", False))
+        parsed["result_text"] = str(result_obj.get("result") or "")[:1000]
+
+    effective_turns: Optional[int] = None
+    if reported_turns is not None or assistant_turns > 0:
+        effective_turns = max(reported_turns or 0, assistant_turns)
+
+    parsed["reported_num_turns"] = reported_turns
+    parsed["assistant_turns"] = assistant_turns
+    parsed["effective_turns"] = effective_turns
+    parsed["num_turns"] = effective_turns
+    parsed["tool_calls"] = tool_calls
     return parsed
 
 
@@ -2072,8 +2540,12 @@ def _run_preflight_task(
     task: Dict[str, Any],
     test_cmd_tmpl: str,
     setup_cmd: Optional[str],
+    teardown_cmd: Optional[str],
     verify_gold: bool,
-    timeout: int,
+    isolation: str,
+    setup_timeout: int,
+    test_timeout: int,
+    task_label: str = "",
 ) -> Tuple[str, str]:
     task_id = task["id"]
     wt_base = run_wt_root / f"{task_id}-preflight-base"
@@ -2081,9 +2553,9 @@ def _run_preflight_task(
     test_cmd = _format_test_cmd(test_cmd_tmpl, task["test_files"])
 
     try:
-        _create_worktree(repo, wt_base, task["base_commit"])
+        _create_sandbox(repo, wt_base, task["base_commit"], isolation=isolation)
         if setup_cmd:
-            s_proc = run_shell(setup_cmd, cwd=wt_base, timeout=timeout)
+            s_proc = run_shell(setup_cmd, cwd=wt_base, timeout=setup_timeout)
             if s_proc.returncode != 0:
                 return "SKIPPED_ENV_BROKEN", f"setup_cmd failed at base: {s_proc.stderr.strip() or s_proc.stdout.strip()}"
 
@@ -2092,60 +2564,75 @@ def _run_preflight_task(
         if apply_proc.returncode != 0:
             return "SKIPPED_PATCH_CONFLICT", apply_proc.stderr.strip()
 
-        t_proc = run_shell(test_cmd, cwd=wt_base, timeout=timeout)
+        t_proc = run_shell(test_cmd, cwd=wt_base, timeout=test_timeout)
         if t_proc.returncode == 0:
             return "SKIPPED_ALREADY_PASSES", "test_cmd passed on base commit with test patch applied."
     finally:
-        _remove_worktree(repo, wt_base)
+        _run_teardown(teardown_cmd, wt_base, timeout=setup_timeout, task_label=task_label, arm_name="preflight-base", trial_idx=0)
+        _remove_sandbox(repo, wt_base, isolation=isolation)
 
     if verify_gold:
         try:
-            _create_worktree(repo, wt_head, task["head_commit"])
+            _create_sandbox(repo, wt_head, task["head_commit"], isolation=isolation)
             if setup_cmd:
-                s_proc = run_shell(setup_cmd, cwd=wt_head, timeout=timeout)
+                s_proc = run_shell(setup_cmd, cwd=wt_head, timeout=setup_timeout)
                 if s_proc.returncode != 0:
                     return "SKIPPED_ENV_BROKEN", f"setup_cmd failed at head: {s_proc.stderr.strip() or s_proc.stdout.strip()}"
-            t_proc = run_shell(test_cmd, cwd=wt_head, timeout=timeout)
+            t_proc = run_shell(test_cmd, cwd=wt_head, timeout=test_timeout)
             if t_proc.returncode != 0:
                 tail = (t_proc.stderr + "\n" + t_proc.stdout).strip()[-500:]
                 return "SKIPPED_ENV_BROKEN", f"test_cmd failed at head commit ({t_proc.returncode}): {tail}"
         finally:
-            _remove_worktree(repo, wt_head)
+            _run_teardown(teardown_cmd, wt_head, timeout=setup_timeout, task_label=task_label, arm_name="preflight-head", trial_idx=0)
+            _remove_sandbox(repo, wt_head, isolation=isolation)
 
     return "VALID", ""
 
 
-def _run_arm(
+def _run_single_trial(
     repo: pathlib.Path,
     wt_path: pathlib.Path,
     task: Dict[str, Any],
+    task_label: str,
     arm_name: str,
+    trial_idx: int,
     harness_files: Dict[str, bytes],
     test_cmd_tmpl: str,
     setup_cmd: Optional[str],
+    teardown_cmd: Optional[str],
     claude_cmd: str,
     max_turns: int,
-    timeout: int,
+    agent_timeout: int,
+    setup_timeout: int,
+    test_timeout: int,
     permission_mode: str,
     allowed_tools: Optional[str],
     model: Optional[str],
+    isolation: str,
+    isolate_claude: bool,
+    empty_mcp_path: pathlib.Path,
     keep_worktrees: bool,
 ) -> Dict[str, Any]:
     start = time.monotonic()
     test_cmd = _format_test_cmd(test_cmd_tmpl, task["test_files"])
     try:
-        _create_worktree(repo, wt_path, task["base_commit"])
+        _create_sandbox(repo, wt_path, task["base_commit"], isolation=isolation)
         overlaid = _overlay_harness(wt_path, harness_files)
 
         if setup_cmd:
-            s_proc = run_shell(setup_cmd, cwd=wt_path, timeout=timeout)
+            s_proc = run_shell(setup_cmd, cwd=wt_path, timeout=setup_timeout)
             if s_proc.returncode != 0:
                 return {
                     "arm": arm_name,
+                    "trial": trial_idx,
                     "passed": False,
                     "error": f"setup_cmd failed: {(s_proc.stderr or s_proc.stdout).strip()[-400:]}",
                     "duration_sec": round(time.monotonic() - start, 2),
                     "num_turns": None,
+                    "reported_num_turns": None,
+                    "assistant_turns": 0,
+                    "effective_turns": None,
+                    "tool_calls": 0,
                     "cost_usd": None,
                     "files_edited": [],
                     "file_recall": 0.0,
@@ -2157,15 +2644,23 @@ def _run_arm(
         cmd: List[str] = [
             claude_cmd,
             "-p",
-            task["prompt"],
             "--output-format",
-            "json",
+            "stream-json",
+            "--verbose",
             "--no-session-persistence",
             "--max-turns",
             str(max_turns),
             "--permission-mode",
             permission_mode,
         ]
+        if isolate_claude:
+            cmd.extend([
+                "--setting-sources",
+                "project,local",
+                "--strict-mcp-config",
+                "--mcp-config",
+                str(empty_mcp_path),
+            ])
         if allowed_tools:
             cmd.extend(["--allowedTools", allowed_tools])
         if model:
@@ -2180,7 +2675,7 @@ def _run_arm(
         agent_stderr = ""
         agent_rc = 0
         try:
-            a_proc = run_cmd(cmd, cwd=wt_path, env=env, timeout=timeout)
+            a_proc = run_cmd(cmd, cwd=wt_path, env=env, timeout=agent_timeout, input_text=task["prompt"])
             agent_stdout = a_proc.stdout
             agent_stderr = a_proc.stderr
             agent_rc = a_proc.returncode
@@ -2190,7 +2685,7 @@ def _run_arm(
             agent_stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
             agent_rc = -1
 
-        parsed = _parse_agent_json(agent_stdout)
+        parsed = _parse_agent_output(agent_stdout)
 
         # Capture edited files excluding overlaid harness paths
         st_proc = run_cmd(["git", "status", "--porcelain"], cwd=wt_path)
@@ -2214,7 +2709,10 @@ def _run_arm(
         )
 
         # Diff stat excluding harness files
-        diff_args = ["git", "diff", "--stat", "--", ".", ":!CLAUDE.md", f":!{HARNESS_RULE_GLOB}", f":!{HARNESS_SKILL_GLOB}"]
+        diff_args = [
+            "git", "diff", "--stat", "--", ".",
+            ":!CLAUDE.md", ":!AGENTS.md", f":!{HARNESS_RULE_GLOB}", f":!{HARNESS_SKILL_GLOB}",
+        ]
         diff_stat_proc = run_cmd(diff_args, cwd=wt_path)
 
         # Anti-cheat grading: restore test files & apply sealed test patch
@@ -2225,26 +2723,31 @@ def _run_arm(
             test_tail = f"Failed to apply sealed test patch: {apply_proc.stderr.strip()}"
             passed = False
         else:
-            t_proc = run_shell(test_cmd, cwd=wt_path, timeout=timeout)
+            t_proc = run_shell(test_cmd, cwd=wt_path, timeout=test_timeout)
             test_rc = t_proc.returncode
             passed = test_rc == 0
             test_tail = (t_proc.stderr + "\n" + t_proc.stdout).strip()[-800:]
 
         error_msg = ""
         if timed_out:
-            error_msg = f"agent timed out after {timeout}s"
+            error_msg = f"agent timed out after {agent_timeout}s"
         elif agent_rc != 0 and not passed:
             error_msg = agent_stderr.strip()[-400:] or f"agent exited with {agent_rc}"
 
         return {
             "arm": arm_name,
+            "trial": trial_idx,
             "passed": passed,
             "timed_out": timed_out,
             "agent_exit_code": agent_rc,
             "agent_is_error": parsed["is_error"],
             "error": error_msg,
             "duration_sec": round(time.monotonic() - start, 2),
-            "num_turns": parsed["num_turns"],
+            "num_turns": parsed["effective_turns"],
+            "reported_num_turns": parsed["reported_num_turns"],
+            "assistant_turns": parsed["assistant_turns"],
+            "effective_turns": parsed["effective_turns"],
+            "tool_calls": parsed["tool_calls"],
             "cost_usd": parsed["cost_usd"],
             "duration_ms": parsed["duration_ms"],
             "usage": parsed["usage"],
@@ -2255,51 +2758,125 @@ def _run_arm(
             "diff_stat": diff_stat_proc.stdout.strip(),
         }
     finally:
+        _run_teardown(teardown_cmd, wt_path, timeout=setup_timeout, task_label=task_label, arm_name=arm_name, trial_idx=trial_idx)
         if not keep_worktrees:
-            _remove_worktree(repo, wt_path)
+            _remove_sandbox(repo, wt_path, isolation=isolation)
+
+
+def _aggregate_arm_trials(arm_name: str, trials: List[Dict[str, Any]]) -> Dict[str, Any]:
+    total = len(trials)
+    passed_count = sum(1 for t in trials if t.get("passed"))
+    majority_passed = (passed_count > 0) if total == 1 else (passed_count * 2 > total)
+    turns_vals = [_turn_metric(t) for t in trials if _turn_metric(t) is not None]
+    tool_vals = [float(t["tool_calls"]) for t in trials if t.get("tool_calls") is not None]
+    dur_vals = [float(t["duration_sec"]) for t in trials if t.get("duration_sec") is not None]
+    cost_vals = [float(t["cost_usd"]) for t in trials if t.get("cost_usd") is not None]
+    recall_vals = [float(t["file_recall"]) for t in trials if t.get("file_recall") is not None]
+    last = trials[-1] if trials else {}
+
+    return {
+        "arm": arm_name,
+        "passed": majority_passed,
+        "trials_total": total,
+        "trials_passed": passed_count,
+        "pass_rate": round(passed_count / float(total), 3) if total > 0 else 0.0,
+        "num_turns": _safe_mean(turns_vals),  # type: ignore[arg-type]
+        "effective_turns": _safe_mean(turns_vals),  # type: ignore[arg-type]
+        "tool_calls": _safe_mean(tool_vals),
+        "duration_sec": _safe_mean(dur_vals),  # type: ignore[arg-type]
+        "cost_usd": _safe_mean(cost_vals),
+        "file_recall": _safe_mean(recall_vals),
+        "files_edited": sorted({f for t in trials for f in (t.get("files_edited") or [])}),
+        "test_log_tail": last.get("test_log_tail", ""),
+        "error": last.get("error", ""),
+        "trials": trials,
+    }
+
+
+def _redact_report(full_report: Dict[str, Any]) -> Dict[str, Any]:
+    redacted_results: List[Dict[str, Any]] = []
+    for idx, r in enumerate(full_report.get("results", []), start=1):
+        label = r.get("label") or f"Task {idx}"
+        redacted_results.append({
+            "id": label,
+            "label": label,
+            "baseline": r.get("baseline"),
+            "treated": r.get("treated"),
+        })
+    redacted_skipped = [
+        {"id": f"Skipped {idx}", "reason": sk["reason"], "detail": sk["detail"]}
+        for idx, sk in enumerate(full_report.get("skipped", []), start=1)
+    ]
+    return {
+        **full_report,
+        "redacted": True,
+        "results": redacted_results,
+        "skipped": redacted_skipped,
+    }
 
 
 def render_scorecard_markdown(report: Dict[str, Any]) -> str:
     sc = report["scorecard"]
     turns_delta = f"{sc['turns_reduction_pct']:+.1f}% saved" if sc["turns_reduction_pct"] is not None else "n/a"
+    tools_delta = f"{sc['tool_calls_reduction_pct']:+.1f}% saved" if sc["tool_calls_reduction_pct"] is not None else "n/a"
     dur_delta = f"{sc['duration_reduction_pct']:+.1f}% saved" if sc["duration_reduction_pct"] is not None else "n/a"
     mean_b_turns = sc["mean_baseline_turns"] if sc["mean_baseline_turns"] is not None else "n/a"
     mean_t_turns = sc["mean_treated_turns"] if sc["mean_treated_turns"] is not None else "n/a"
+    mean_b_tools = sc["mean_baseline_tool_calls"] if sc["mean_baseline_tool_calls"] is not None else "n/a"
+    mean_t_tools = sc["mean_treated_tool_calls"] if sc["mean_treated_tool_calls"] is not None else "n/a"
     mean_b_dur = sc["mean_baseline_duration_sec"] if sc["mean_baseline_duration_sec"] is not None else "n/a"
     mean_t_dur = sc["mean_treated_duration_sec"] if sc["mean_treated_duration_sec"] is not None else "n/a"
     mean_b_rec = sc["mean_baseline_file_recall"] if sc["mean_baseline_file_recall"] is not None else "n/a"
     mean_t_rec = sc["mean_treated_file_recall"] if sc["mean_treated_file_recall"] is not None else "n/a"
 
+    b_ci = sc.get("baseline_ci_95") or [0.0, 0.0]
+    t_ci = sc.get("treated_ci_95") or [0.0, 0.0]
+    redacted = bool(report.get("redacted", True))
+    paired_total = sc.get("total_paired_trials", sc["validated_count"])
+
     lines: List[str] = [
         f"### repo-gym eval Scorecard — **{sc['verdict']}**",
         "",
-        f"- **Run ID:** `{report['run_id']}`",
-        f"- **Validated F2P tasks:** {sc['validated_count']} (skipped: {len(report.get('skipped', []))})",
+        f"- **Run ID:** `{report['run_id']}` | **Isolation:** `{report.get('isolation', 'archive')}` | **Trials/task:** {report.get('trials', 1)}",
+        f"- **Validated F2P tasks:** {sc['validated_count']} ({paired_total} paired trial(s), skipped: {len(report.get('skipped', []))})",
         f"- **Baseline fingerprint:** `{report['baseline_fingerprint'][:12]}` | **Treated fingerprint:** `{report['treated_fingerprint'][:12]}`",
+        f"- **Exact McNemar p-value:** `{sc['mcnemar_p']}` | **Total cost:** `${sc.get('total_cost_usd', 0.0):.4f}`",
         "",
         "| Metric | Baseline | Treated | Delta |",
         "| :--- | :---: | :---: | :---: |",
-        f"| Pass rate | {sc['baseline_passed']}/{sc['validated_count']} | {sc['treated_passed']}/{sc['validated_count']} | {sc['treated_passed'] - sc['baseline_passed']:+d} |",
-        f"| Mean turns | {mean_b_turns} | {mean_t_turns} | {turns_delta} |",
+        f"| Trial pass rate | {sc['baseline_trial_passes']}/{paired_total} (CI {b_ci[0]:.0%}–{b_ci[1]:.0%}) | {sc['treated_trial_passes']}/{paired_total} (CI {t_ci[0]:.0%}–{t_ci[1]:.0%}) | {sc['treated_trial_passes'] - sc['baseline_trial_passes']:+d} |",
+        f"| Mean effective turns | {mean_b_turns} | {mean_t_turns} | {turns_delta} |",
+        f"| Mean tool calls | {mean_b_tools} | {mean_t_tools} | {tools_delta} |",
         f"| Mean duration (s) | {mean_b_dur} | {mean_t_dur} | {dur_delta} |",
         f"| Mean file recall | {mean_b_rec} | {mean_t_rec} | — |",
         "",
-        f"- Fixed by harness: **{sc['fixed_by_harness']}** | Regressed by harness: **{sc['regressed_by_harness']}** | Both pass: **{sc['both_pass']}** | Both fail: **{sc['both_fail']}**",
+        f"- Fixed trials: **{sc['fixed_by_harness']}** | Regressed trials: **{sc['regressed_by_harness']}** | Both pass: **{sc['both_pass']}** | Both fail: **{sc['both_fail']}**",
     ]
     for note in sc.get("notes", []):
         lines.append(f"- Note: {note}")
 
     if report.get("results"):
-        lines.extend([
-            "",
-            "| Task | Title | Baseline | Treated |",
-            "| :--- | :--- | :---: | :---: |",
-        ])
+        lines.append("")
+        if redacted:
+            lines.extend([
+                "| Task | Baseline | Treated |",
+                "| :--- | :---: | :---: |",
+            ])
+        else:
+            lines.extend([
+                "| Task | Title | Baseline | Treated |",
+                "| :--- | :--- | :---: | :---: |",
+            ])
         for r in report["results"]:
-            bp = "PASS" if (r.get("baseline") or {}).get("passed") else "FAIL"
-            tp = "PASS" if (r.get("treated") or {}).get("passed") else "FAIL"
-            short_title = (r.get("title") or "")[:60]
-            lines.append(f"| `{r['id']}` | {short_title} | {bp} | {tp} |")
+            b_arm = r.get("baseline") or {}
+            t_arm = r.get("treated") or {}
+            bp = f"{b_arm.get('trials_passed', int(bool(b_arm.get('passed'))))}/{b_arm.get('trials_total', 1)}" if b_arm else "n/a"
+            tp = f"{t_arm.get('trials_passed', int(bool(t_arm.get('passed'))))}/{t_arm.get('trials_total', 1)}" if t_arm else "n/a"
+            if redacted:
+                lines.append(f"| `{r['id']}` | {bp} | {tp} |")
+            else:
+                short_title = (r.get("title") or "")[:60]
+                lines.append(f"| `{r['id']}` | {short_title} | {bp} | {tp} |")
 
     if report.get("skipped"):
         lines.extend(["", "#### Skipped During Preflight"])
@@ -2328,80 +2905,142 @@ def cmd_eval(args: argparse.Namespace) -> int:
     run_wt_root = state_dir / "worktrees" / run_id
     run_dir = state_dir / "runs" / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
+    partial_path = run_dir / "partial.jsonl"
 
-    validated: List[Dict[str, Any]] = []
+    empty_mcp_path = state_dir / "empty_mcp.json"
+    empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
+
+    agent_timeout = int(args.agent_timeout if args.agent_timeout is not None else args.timeout)
+    setup_timeout = int(args.setup_timeout if args.setup_timeout is not None else min(args.timeout, 600))
+    test_timeout = int(args.test_timeout if args.test_timeout is not None else min(args.timeout, 600))
+    num_trials = max(1, int(args.trials))
+
+    allowed_tools = args.allowed_tools
+    if not allowed_tools and args.permission_mode == "acceptEdits" and args.auto_allow_test_cmd:
+        allowed_tools = derive_default_allowed_tools(args.test_cmd)
+
+    def log_progress(msg: str) -> None:
+        if not args.json:
+            sys.stderr.write(msg + "\n")
+            sys.stderr.flush()
+
+    validated: List[Tuple[str, Dict[str, Any]]] = []
     skipped: List[Dict[str, Any]] = []
-    for task in holdout.get("tasks", []):
+    for idx, task in enumerate(holdout.get("tasks", []), start=1):
         if len(validated) >= args.limit:
             break
+        task_label = f"Task {len(validated) + 1}"
+        log_progress(f"[preflight] Checking candidate {idx}...")
         status, detail = _run_preflight_task(
             repo=repo,
             run_wt_root=run_wt_root,
             task=task,
             test_cmd_tmpl=args.test_cmd,
             setup_cmd=args.setup_cmd,
+            teardown_cmd=args.teardown_cmd,
             verify_gold=args.verify_gold,
-            timeout=args.timeout,
+            isolation=args.isolation,
+            setup_timeout=setup_timeout,
+            test_timeout=test_timeout,
+            task_label=f"candidate-{idx}",
         )
         if status == "VALID":
-            validated.append(task)
+            log_progress(f"[preflight] {task_label}: VALID")
+            validated.append((task_label, task))
         else:
+            log_progress(f"[preflight] Candidate {idx}: {status}")
             skipped.append({"id": task["id"], "reason": status, "detail": detail})
 
-    results: List[Dict[str, Any]] = []
     arms_to_run = ["baseline", "treated"] if args.arms == "both" else [args.arms]
+    total_runs = len(validated) * len(arms_to_run) * num_trials
+    completed_runs = 0
+    results: List[Dict[str, Any]] = []
 
-    for task in validated:
-        row: Dict[str, Any] = {
-            "id": task["id"],
-            "title": task.get("title", ""),
-            "prod_files": task.get("prod_files", []),
-            "baseline": None,
-            "treated": None,
-        }
-        for arm in arms_to_run:
-            h_files = baseline_files if arm == "baseline" else treated_files
-            wt_path = run_wt_root / f"{task['id']}-{arm}"
-            arm_res = _run_arm(
-                repo=repo,
-                wt_path=wt_path,
-                task=task,
-                arm_name=arm,
-                harness_files=h_files,
-                test_cmd_tmpl=args.test_cmd,
-                setup_cmd=args.setup_cmd,
-                claude_cmd=args.claude_cmd,
-                max_turns=args.max_turns,
-                timeout=args.timeout,
-                permission_mode=args.permission_mode,
-                allowed_tools=args.allowed_tools,
-                model=args.model,
-                keep_worktrees=args.keep_worktrees,
-            )
-            row[arm] = arm_res
-        results.append(row)
+    with partial_path.open("w", encoding="utf-8") as partial_fh:
+        for task_label, task in validated:
+            row: Dict[str, Any] = {
+                "id": task["id"],
+                "label": task_label,
+                "title": task.get("title", ""),
+                "prod_files": task.get("prod_files", []),
+                "baseline": None,
+                "treated": None,
+            }
+            for arm in arms_to_run:
+                h_files = baseline_files if arm == "baseline" else treated_files
+                arm_trials: List[Dict[str, Any]] = []
+                for t_idx in range(1, num_trials + 1):
+                    wt_path = run_wt_root / f"{task['id']}-{arm}-t{t_idx}"
+                    trial_res = _run_single_trial(
+                        repo=repo,
+                        wt_path=wt_path,
+                        task=task,
+                        task_label=task_label,
+                        arm_name=arm,
+                        trial_idx=t_idx,
+                        harness_files=h_files,
+                        test_cmd_tmpl=args.test_cmd,
+                        setup_cmd=args.setup_cmd,
+                        teardown_cmd=args.teardown_cmd,
+                        claude_cmd=args.claude_cmd,
+                        max_turns=args.max_turns,
+                        agent_timeout=agent_timeout,
+                        setup_timeout=setup_timeout,
+                        test_timeout=test_timeout,
+                        permission_mode=args.permission_mode,
+                        allowed_tools=allowed_tools,
+                        model=args.model,
+                        isolation=args.isolation,
+                        isolate_claude=args.isolate_claude,
+                        empty_mcp_path=empty_mcp_path,
+                        keep_worktrees=args.keep_worktrees,
+                    )
+                    arm_trials.append(trial_res)
+                    completed_runs += 1
+                    verdict_lbl = "PASS" if trial_res["passed"] else "FAIL"
+                    cost_lbl = f"${trial_res['cost_usd']:.2f}" if trial_res.get("cost_usd") is not None else "n/a"
+                    log_progress(
+                        f"[{completed_runs}/{total_runs}] {task_label} (t{t_idx}/{num_trials}) {arm}: {verdict_lbl} | "
+                        f"turns={trial_res.get('effective_turns')} tools={trial_res.get('tool_calls')} "
+                        f"{trial_res['duration_sec']}s {cost_lbl}"
+                    )
+                    partial_fh.write(json.dumps({"task_label": task_label, **trial_res}) + "\n")
+                    partial_fh.flush()
+                row[arm] = _aggregate_arm_trials(arm, arm_trials)
+            results.append(row)
 
     scorecard = compute_scorecard(results)
-    report = {
+    full_report = {
         "version": VERSION,
         "run_id": run_id,
         "repo": str(repo),
         "test_cmd": args.test_cmd,
         "setup_cmd": args.setup_cmd,
+        "teardown_cmd": args.teardown_cmd,
+        "isolation": args.isolation,
+        "isolate_claude": args.isolate_claude,
+        "trials": num_trials,
+        "allowed_tools": allowed_tools,
         "arms": args.arms,
+        "redacted": False,
         "baseline_fingerprint": baseline_fp,
         "treated_fingerprint": treated_fp,
         "skipped": skipped,
         "results": results,
         "scorecard": scorecard,
     }
-    write_json(run_dir / "report.json", report)
-    write_json(state_dir / "runs" / "latest.json", report)
+    redacted_report = _redact_report(full_report)
 
+    write_json(run_dir / "report_unredacted.json", full_report)
+    write_json(run_dir / "report.json", redacted_report)
+    write_json(state_dir / "runs" / "latest.json", redacted_report)
+    write_json(state_dir / "runs" / "latest_unredacted.json", full_report)
+
+    display_report = full_report if args.show_titles else redacted_report
     if args.json:
-        print(json.dumps(report, indent=2))
+        print(json.dumps(display_report, indent=2))
     else:
-        print(render_scorecard_markdown(report))
+        print(render_scorecard_markdown(display_report))
     return 0
 
 
@@ -2432,16 +3071,20 @@ def _active_rules_for_paths(repo: pathlib.Path, paths: Sequence[str]) -> List[st
 def cmd_diagnose(args: argparse.Namespace) -> int:
     repo = pathlib.Path(args.repo).resolve()
     state_dir = resolve_state_dir(repo, args.state_dir)
+    want_unredacted = bool(getattr(args, "show_titles", False))
     if args.run_id == "latest":
-        report_path = state_dir / "runs" / "latest.json"
+        cand = state_dir / "runs" / ("latest_unredacted.json" if want_unredacted else "latest.json")
+        report_path = cand if cand.is_file() else (state_dir / "runs" / "latest.json")
     else:
-        report_path = state_dir / "runs" / args.run_id / "report.json"
+        cand = state_dir / "runs" / args.run_id / ("report_unredacted.json" if want_unredacted else "report.json")
+        report_path = cand if cand.is_file() else (state_dir / "runs" / args.run_id / "report.json")
 
     if not report_path.is_file():
         raise RepoGymError(f"Eval report not found at {report_path}", code="NO_REPORT")
 
     report = read_json(report_path)
     sc = report["scorecard"]
+    redacted = not want_unredacted
     items: List[Dict[str, Any]] = []
 
     for r in report.get("results", []):
@@ -2454,27 +3097,30 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
         category = "REGRESSED" if (bp and not tp) else "STILL_FAILING"
         touched = sorted(set((treat.get("files_edited") or []) + (r.get("prod_files") or [])))
         active_rules = _active_rules_for_paths(repo, touched)
-        items.append({
-            "id": r["id"],
-            "title": r.get("title", ""),
+        entry: Dict[str, Any] = {
+            "id": r.get("label") if redacted else r["id"],
             "category": category,
             "baseline_passed": bp,
             "treated_passed": tp,
-            "baseline_turns": base.get("num_turns"),
-            "treated_turns": treat.get("num_turns"),
+            "baseline_turns": base.get("effective_turns", base.get("num_turns")),
+            "treated_turns": treat.get("effective_turns", treat.get("num_turns")),
             "baseline_recall": base.get("file_recall"),
             "treated_recall": treat.get("file_recall"),
             "active_rules": active_rules,
             "treated_error_tail": (treat.get("test_log_tail") or treat.get("error") or "")[-400:],
-        })
+        }
+        if not redacted:
+            entry["title"] = r.get("title", "")
+        items.append(entry)
 
     payload = {
         "run_id": report["run_id"],
         "verdict": sc["verdict"],
+        "redacted": redacted,
         "items": items,
         "guidance": (
             "Refine using GENERAL repository principles only (never add hints for specific holdout tasks). "
-            "Prune noisy or conflicting rules in CLAUDE.md / .claude/rules/. "
+            "Prune noisy or conflicting rules in CLAUDE.md / AGENTS.md / .claude/rules/. "
             "Limit to 1 pruning pass; if still REGRESSED, run `repo-gym rollback`."
         ),
     }
@@ -2488,7 +3134,8 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
             print("- No regressions or failing tasks to diagnose.")
         for it in items:
             print(f"#### `{it['id']}` — {it['category']}")
-            print(f"- Title: {it['title']}")
+            if not redacted and it.get("title"):
+                print(f"- Title: {it['title']}")
             print(f"- Baseline: {'PASS' if it['baseline_passed'] else 'FAIL'} (turns={it['baseline_turns']}, recall={it['baseline_recall']}) | Treated: {'PASS' if it['treated_passed'] else 'FAIL'} (turns={it['treated_turns']}, recall={it['treated_recall']})")
             print(f"- Active rules: {', '.join(f'`{r}`' for r in it['active_rules']) or 'none'}")
             if it["treated_error_tail"]:
@@ -2533,6 +3180,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--state-dir", default=None)
     p_mine.add_argument("--source", choices=["auto", "github", "git"], default="auto")
     p_mine.add_argument("--limit", type=int, default=80)
+    p_mine.add_argument("--since", default=None, help="Only mine PRs/commits on or after YYYY-MM-DD.")
+    p_mine.add_argument("--days", type=int, default=None, help="Only mine PRs/commits from the last N days.")
+    p_mine.add_argument("--max-review-comments", type=int, default=15, help="Max stratified review comments per subsystem in digest.")
     p_mine.add_argument("--holdout-count", type=int, default=5)
     p_mine.add_argument("--max-files", type=int, default=12)
     p_mine.add_argument("--max-diff-lines", type=int, default=600)
@@ -2559,9 +3209,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--state-dir", default=None)
     p_eval.add_argument("--test-cmd", required=True)
     p_eval.add_argument("--setup-cmd", default=None)
+    p_eval.add_argument("--teardown-cmd", default=None, help="Optional cleanup hook run in each sandbox before removal.")
     p_eval.add_argument("--limit", type=int, default=5)
-    p_eval.add_argument("--max-turns", type=int, default=25)
-    p_eval.add_argument("--timeout", type=int, default=300)
+    p_eval.add_argument("--trials", type=int, default=1, help="Independent trials per (task, arm).")
+    p_eval.add_argument("--max-turns", type=int, default=40)
+    p_eval.add_argument("--timeout", type=int, default=1200, help="Fallback timeout in seconds.")
+    p_eval.add_argument("--agent-timeout", type=int, default=None, help="Agent subprocess timeout in seconds.")
+    p_eval.add_argument("--setup-timeout", type=int, default=None, help="Setup/teardown hook timeout in seconds.")
+    p_eval.add_argument("--test-timeout", type=int, default=None, help="Grading test command timeout in seconds.")
+    p_eval.add_argument("--isolation", choices=["archive", "worktree"], default="archive", help="Sandbox mode (default: archive hides future git history).")
+    p_eval.add_argument("--isolate-claude", dest="isolate_claude", action="store_true", default=True, help="Exclude user CLAUDE.md, user settings, and MCP servers.")
+    p_eval.add_argument("--no-isolate-claude", dest="isolate_claude", action="store_false")
+    p_eval.add_argument("--auto-allow-test-cmd", dest="auto_allow_test_cmd", action="store_true", default=True)
+    p_eval.add_argument("--no-auto-allow-test-cmd", dest="auto_allow_test_cmd", action="store_false")
     p_eval.add_argument("--model", default=None)
     p_eval.add_argument("--claude-cmd", default="claude")
     p_eval.add_argument("--permission-mode", default="acceptEdits")
@@ -2569,6 +3229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--arms", choices=["both", "baseline", "treated"], default="both")
     p_eval.add_argument("--verify-gold", dest="verify_gold", action="store_true", default=True)
     p_eval.add_argument("--no-verify-gold", dest="verify_gold", action="store_false")
+    p_eval.add_argument("--show-titles", action="store_true", help="Show unredacted PR IDs/titles in output (default: redacted).")
     p_eval.add_argument("--keep-worktrees", action="store_true")
     p_eval.add_argument("--json", action="store_true")
     p_eval.add_argument("--markdown", action="store_true")
@@ -2578,6 +3239,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument("--repo", default=".")
     p_diag.add_argument("--state-dir", default=None)
     p_diag.add_argument("--run-id", default="latest")
+    p_diag.add_argument("--show-titles", action="store_true", help="Show unredacted PR IDs/titles (default: redacted).")
     p_diag.add_argument("--json", action="store_true")
     p_diag.add_argument("--markdown", action="store_true")
     p_diag.set_defaults(func=cmd_diagnose)

@@ -46,7 +46,7 @@ Read `<state_dir>/train_digest.md` (and inspect referenced files in the live rep
 
 Follow [harness-guidelines.md](references/harness-guidelines.md) strictly—bloat *hurts* coding agents:
 
-1. **`CLAUDE.md`** (always loaded — target ≤ 120 lines, hard cap 150):
+1. **`CLAUDE.md` / `AGENTS.md`** (always loaded — target ≤ 120 lines, hard cap 150):
    - Verified build, test (single-file & full), lint, and typecheck commands.
    - Brief architecture map (key directories & data flow — **no** giant directory trees).
    - Repo-wide invariants & recurring non-obvious traps from PR reviews/reverts.
@@ -71,11 +71,13 @@ Fix every `ERROR` (`CLAUDE_MD_BLOAT`, `RULE_FRONTMATTER`, `SKILL_FRONTMATTER`, `
 Run the isolated evaluation comparing Arm A (`baseline` from snapshot) vs. Arm B (`treated` from live repo) on the sealed holdout set. See [replay-design.md](references/replay-design.md) for isolation guarantees.
 
 ```bash
-repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] --limit 5 --max-turns 25 --markdown
+repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] [--teardown-cmd "<cmd>"] --limit 5 --trials 1 --max-turns 40 --markdown
 ```
 
 - Pre-flight validates every holdout task is genuinely **Fail-to-Pass (F2P)** at `base_commit` and passing at `head_commit` before spending Claude turns.
-- Each arm runs in a fresh detached `git worktree` under `/tmp/repo-gym/<slug>/worktrees/` with `CLAUDECODE` unset and `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`.
+- Defaults to `--isolation archive` (single-commit snapshot with **zero future git history**), `--setting-sources project,local`, `--strict-mcp-config`, `stdin` prompt delivery (hidden from `ps`), auto-derived `--allowedTools` for your test command, and `stream-json --verbose` turn/tool counting.
+- Pass `--teardown-cmd "<cmd>"` to clean up ephemeral databases/containers created inside each sandbox (`REPO_GYM_SANDBOX_DIR`).
+- Prints live progress to `stderr`, appends every completed trial to `partial.jsonl`, redacts PR titles/IDs in default reports (`report.json`; full copy saved to `report_unredacted.json`).
 - Grading restores all test files and applies the sealed `.test.patch` after the agent finishes (preventing test tampering).
 
 ---
@@ -85,6 +87,7 @@ repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] --limit
 Present the exact `repo-gym eval` scorecard to the user:
 
 - **`IMPROVED` or `IMPROVED_EFFICIENCY`:** Keep the harness and summarize the files added/changed for human review before committing.
+- **`TENTATIVE_IMPROVEMENT`:** Treated beat baseline, but statistical confidence is low (`p > 0.10` or mixed regressions). Re-run with `--trials 3` or more tasks before treating it as a confirmed win.
 - **`REGRESSED` or `NEUTRAL`:**
   1. Run `repo-gym diagnose --repo . --markdown` to see which tasks regressed/failed and which `.claude/rules/*.md` globs were active.
   2. Perform **at most 1 pruning/tightening pass** using *general* repository principles only (cut noisy or conflicting rules, sharpen vague commands — never add hints for specific holdout tasks).

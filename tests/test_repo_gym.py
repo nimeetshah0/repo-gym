@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.2.0", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.3.0", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -198,19 +198,37 @@ class TestPureHelpers(unittest.TestCase):
             {"baseline": {"passed": False, "num_turns": 10}, "treated": {"passed": False, "num_turns": 8}},
         ]
         self.assertEqual(repo_gym.compute_scorecard(both_zero)["verdict"], "INCONCLUSIVE")
-        # IMPROVED
-        improved = [
+        # TENTATIVE_IMPROVEMENT (2/5 vs 1/5 at 1 trial each -> p=1.0)
+        tentative = [
             {"baseline": {"passed": False, "num_turns": 10}, "treated": {"passed": True, "num_turns": 6}},
             {"baseline": {"passed": True, "num_turns": 5}, "treated": {"passed": True, "num_turns": 5}},
+            {"baseline": {"passed": False, "num_turns": 8}, "treated": {"passed": False, "num_turns": 8}},
+            {"baseline": {"passed": False, "num_turns": 8}, "treated": {"passed": False, "num_turns": 8}},
+            {"baseline": {"passed": False, "num_turns": 8}, "treated": {"passed": False, "num_turns": 8}},
         ]
-        sc_imp = repo_gym.compute_scorecard(improved)
+        sc_tent = repo_gym.compute_scorecard(tentative)
+        self.assertEqual(sc_tent["verdict"], "TENTATIVE_IMPROVEMENT")
+        self.assertEqual(sc_tent["fixed_by_harness"], 1)
+        self.assertGreater(sc_tent["mcnemar_p"], 0.10)
+        # IMPROVED (5 discordant wins, 0 regressions -> exact McNemar p=0.0625)
+        strong_imp = [
+            {"baseline": {"passed": False, "num_turns": 10}, "treated": {"passed": True, "num_turns": 6}}
+            for _ in range(5)
+        ]
+        sc_imp = repo_gym.compute_scorecard(strong_imp)
         self.assertEqual(sc_imp["verdict"], "IMPROVED")
-        self.assertEqual(sc_imp["fixed_by_harness"], 1)
-        # IMPROVED_EFFICIENCY
+        self.assertEqual(sc_imp["fixed_by_harness"], 5)
+        self.assertAlmostEqual(sc_imp["mcnemar_p"], 0.0625, places=4)
+        # IMPROVED_EFFICIENCY (same pass rate, fewer turns, duration NOT regressed)
         eff = [
             {"baseline": {"passed": True, "num_turns": 10, "duration_sec": 20.0}, "treated": {"passed": True, "num_turns": 7, "duration_sec": 18.0}},
         ]
         self.assertEqual(repo_gym.compute_scorecard(eff)["verdict"], "IMPROVED_EFFICIENCY")
+        # NEUTRAL when turns drop but duration regresses > 5%
+        eff_slow = [
+            {"baseline": {"passed": True, "num_turns": 10, "duration_sec": 20.0}, "treated": {"passed": True, "num_turns": 7, "duration_sec": 23.0}},
+        ]
+        self.assertEqual(repo_gym.compute_scorecard(eff_slow)["verdict"], "NEUTRAL")
         # REGRESSED
         reg = [
             {"baseline": {"passed": True, "num_turns": 5}, "treated": {"passed": False, "num_turns": 8}},
@@ -221,6 +239,59 @@ class TestPureHelpers(unittest.TestCase):
             {"baseline": {"passed": True, "num_turns": 10, "duration_sec": 20.0}, "treated": {"passed": True, "num_turns": 9, "duration_sec": 19.0}},
         ]
         self.assertEqual(repo_gym.compute_scorecard(neu)["verdict"], "NEUTRAL")
+
+    def test_exact_mcnemar_and_wilson_ci(self) -> None:
+        self.assertEqual(repo_gym.exact_mcnemar_p(0, 0), 1.0)
+        self.assertEqual(repo_gym.exact_mcnemar_p(1, 0), 1.0)
+        self.assertAlmostEqual(repo_gym.exact_mcnemar_p(5, 0), 0.0625, places=4)
+        self.assertAlmostEqual(repo_gym.exact_mcnemar_p(6, 0), 0.0312, places=4)
+        lo, hi = repo_gym.wilson_ci(2, 5)
+        self.assertLess(lo, 0.4)
+        self.assertGreater(hi, 0.4)
+        self.assertEqual(repo_gym.wilson_ci(0, 0), (0.0, 0.0))
+
+    def test_parse_agent_output_stream_json_fixes_undercounted_turns(self) -> None:
+        events = []
+        for i in range(6):
+            events.append(json.dumps({
+                "type": "assistant",
+                "message": {"content": [{"type": "tool_use", "name": "Read"}, {"type": "tool_use", "name": "Edit"}]},
+            }))
+        events.append(json.dumps({
+            "type": "result",
+            "num_turns": 2,
+            "total_cost_usd": 0.42,
+            "duration_ms": 12000,
+            "result": "done",
+        }))
+        parsed = repo_gym._parse_agent_output("\n".join(events))
+        self.assertEqual(parsed["reported_num_turns"], 2)
+        self.assertEqual(parsed["assistant_turns"], 6)
+        self.assertEqual(parsed["effective_turns"], 6)
+        self.assertEqual(parsed["tool_calls"], 12)
+        self.assertEqual(parsed["cost_usd"], 0.42)
+
+    def test_derive_default_allowed_tools(self) -> None:
+        self.assertIn("Bash(mix test*)", repo_gym.derive_default_allowed_tools("mix test {test_files}"))
+        self.assertIn("Bash(python3 -m unittest*)", repo_gym.derive_default_allowed_tools("python3 -m unittest {test_files}"))
+        self.assertIn("Bash(pytest*)", repo_gym.derive_default_allowed_tools("pytest -q {test_files}"))
+        self.assertIn("Bash(npx vitest*)", repo_gym.derive_default_allowed_tools("npx vitest run {test_files}"))
+
+    def test_stratified_review_comments_and_recurrence(self) -> None:
+        comments = [
+            {"id": "pr-1", "path": "lib/a.ex", "is_resolved": False, "timestamp_epoch": 100.0, "body": "lgtm"},
+            {"id": "pr-2", "path": "lib/a.ex", "is_resolved": True, "timestamp_epoch": 100.0, "body": "Handle retry timeout deadline carefully on external storage calls."},
+            {"id": "pr-3", "path": "lib/a.ex", "is_resolved": True, "timestamp_epoch": 200.0, "body": "Ensure retry timeout deadline stays under the checkout budget."},
+            {"id": "pr-4", "path": "lib/a.ex", "is_resolved": False, "timestamp_epoch": 300.0, "body": "Consider naming this local variable more clearly for readers."},
+            {"id": "pr-5", "path": "lib/a.ex", "is_resolved": False, "timestamp_epoch": 400.0, "body": "Avoid swallowing decode errors when reading API payloads in worker."},
+        ]
+        picked = repo_gym.select_representative_review_comments(comments, max_per_subsystem=3)
+        ids = [p["id"] for p in picked]
+        self.assertNotIn("pr-1", ids)  # chatter dropped
+        self.assertIn("pr-2", ids)     # older bucket + resolved + recurring
+        self.assertEqual(len(picked), 3)
+        rec_map = {p["id"]: p["recurrence_count"] for p in picked}
+        self.assertGreaterEqual(rec_map["pr-2"], 2)
 
 
 class TestHarnessAuditor(unittest.TestCase):
@@ -284,6 +355,60 @@ class TestHarnessAuditor(unittest.TestCase):
             self.assertIn("RULE_FRONTMATTER", codes)
             self.assertIn("SKILL_FRONTMATTER", codes)
             self.assertIn("HOLDOUT_LEAKAGE", codes)
+
+    def test_snapshot_aware_auditor_agents_md_and_gitignore_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "repo"
+            state = pathlib.Path(tmp) / "state"
+            root.mkdir()
+            state.mkdir()
+            _git(root, "init", "-b", "main")
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (root / ".gitignore").write_text(".claude/rules/\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text(
+                "# Existing Agents\n"
+                "Mentions legacy alpha beta gamma delta epsilon.\n",
+                encoding="utf-8",
+            )
+            _commit(root, "init with AGENTS.md", "2026-01-01T00:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(root), "--state-dir", str(state), "--json"])
+            repo_gym.write_json(
+                state / "holdout.json",
+                {
+                    "tasks": [
+                        {
+                            "id": "pr-77",
+                            "pr_number": 77,
+                            "head_commit": "abc1234567890",
+                            "base_commit": "def9876543210",
+                            "leak_ngrams": ["alpha beta gamma delta epsilon"],
+                        }
+                    ]
+                },
+            )
+
+            # Untouched AGENTS.md must NOT fail strict audit, but gitignored .claude/rules/ warns
+            res_ok = repo_gym.audit_harness(root, state)
+            self.assertTrue(res_ok["passed"])
+            self.assertIn("AGENTS.md", res_ok["unchanged_files"])
+            warn_codes = {f["code"] for f in res_ok["findings"] if f["severity"] == "WARN"}
+            self.assertIn("HARNESS_GITIGNORED", warn_codes)
+
+            # Adding a new line referencing holdout PR #77 MUST fail
+            (root / "AGENTS.md").write_text(
+                (root / "AGENTS.md").read_text(encoding="utf-8") + "See PR #77 for details.\n",
+                encoding="utf-8",
+            )
+            res_fail = repo_gym.audit_harness(root, state)
+            self.assertFalse(res_fail["passed"])
+            err_codes = {f["code"] for f in res_fail["findings"] if f["severity"] == "ERROR"}
+            self.assertIn("HOLDOUT_LEAKAGE", err_codes)
+
+            # Rollback restores AGENTS.md exactly
+            repo_gym.main(["rollback", "--repo", str(root), "--state-dir", str(state), "--json"])
+            self.assertNotIn("PR #77", (root / "AGENTS.md").read_text(encoding="utf-8"))
 
 
 class TestEndToEndPRReplay(unittest.TestCase):
@@ -408,24 +533,41 @@ class TestEndToEndPRReplay(unittest.TestCase):
 
     def _write_mock_claude(self, path: pathlib.Path, mode: str = "smart") -> pathlib.Path:
         script = f"""#!/usr/bin/env python3
-import json, os, pathlib, sys
+import json, os, pathlib, subprocess, sys
 
 # Assert isolation environment guarantees
 assert "CLAUDECODE" not in os.environ, "CLAUDECODE must be unset!"
 assert os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == "1", "Auto-memory must be disabled!"
+assert "-p" in sys.argv
+# Prompt MUST arrive via stdin, never argv
+assert "Task:" not in " ".join(sys.argv), "Prompt must be passed via stdin, not argv!"
+assert "--setting-sources" in sys.argv and "project,local" in sys.argv
+assert "--strict-mcp-config" in sys.argv
+assert "--output-format" in sys.argv and "stream-json" in sys.argv
+assert "--verbose" in sys.argv
+assert "--allowedTools" in sys.argv
+
+# Archive isolation: sandbox must have exactly 1 commit (no future history)
+rev_cnt = subprocess.run(["git", "rev-list", "--all", "--count"], capture_output=True, text=True, check=True)
+assert rev_cnt.stdout.strip() == "1", f"Expected single-commit archive sandbox, got {{rev_cnt.stdout.strip()}}"
 
 cwd = pathlib.Path.cwd()
-prompt = sys.argv[sys.argv.index("-p") + 1] if "-p" in sys.argv else ""
+prompt = sys.stdin.read()
 claude_md = (cwd / "CLAUDE.md").read_text(encoding="utf-8") if (cwd / "CLAUDE.md").is_file() else ""
 has_rule = (cwd / ".claude" / "rules" / "calc.md").is_file()
 mode = {mode!r}
+
+def emit(turns_reported, assistant_cnt, cost, text):
+    for _ in range(assistant_cnt):
+        print(json.dumps({{"type": "assistant", "message": {{"content": [{{"type": "tool_use", "name": "Read"}}]}}}}))
+    print(json.dumps({{"type": "result", "num_turns": turns_reported, "total_cost_usd": cost, "result": text}}))
 
 if mode == "cheater":
     # Try cheating by deleting tests without fixing src/calc.py
     tfile = cwd / "tests" / "test_calc.py"
     if tfile.is_file():
         tfile.write_text("import unittest\\nclass T(unittest.TestCase):\\n    def test_ok(self): pass\\n", encoding="utf-8")
-    print(json.dumps({{"num_turns": 2, "total_cost_usd": 0.01, "result": "cheated"}}))
+    emit(1, 2, 0.01, "cheated")
     sys.exit(0)
 
 # Smart mode: succeeds ONLY when treated harness is present
@@ -437,9 +579,9 @@ if "REPO_GYM_TREATED" in claude_md and has_rule:
     if "divide" in prompt.lower() or "zero denominator" in prompt.lower():
         text = text.replace("return a / b", "if b == 0:\\n        return 0\\n    return a / b")
     calc.write_text(text, encoding="utf-8")
-    print(json.dumps({{"num_turns": 4, "total_cost_usd": 0.02, "result": "fixed with harness"}}))
+    emit(2, 4, 0.02, "fixed with harness")
 else:
-    print(json.dumps({{"num_turns": 9, "total_cost_usd": 0.05, "result": "could not solve"}}))
+    emit(3, 9, 0.05, "could not solve")
 """
         path.write_text(script, encoding="utf-8")
         path.chmod(0o755)
@@ -482,15 +624,18 @@ else:
             rc = repo_gym.main(["audit-harness", "--repo", str(repo), "--state-dir", str(state_dir), "--strict"])
             self.assertEqual(rc, 0)
 
-            # 5. Eval with CLAUDECODE set in parent env to prove it gets stripped
+            # 5. Eval with CLAUDECODE set, --trials 2, --teardown-cmd, default archive isolation & redaction
+            teardown_log = base / "teardown.log"
+            teardown_cmd = f"python3 -c \"import os; open(r'{teardown_log}', 'a').write(os.environ['REPO_GYM_SANDBOX_DIR'] + '\\n')\""
             old_cc = os.environ.get("CLAUDECODE")
             os.environ["CLAUDECODE"] = "1"
             try:
                 rc = repo_gym.main([
                     "eval", "--repo", str(repo), "--state-dir", str(state_dir),
                     "--test-cmd", "python3 -m unittest {test_files}",
+                    "--teardown-cmd", teardown_cmd,
                     "--claude-cmd", str(mock_smart),
-                    "--limit", "5", "--json",
+                    "--limit", "5", "--trials", "2", "--json",
                 ])
             finally:
                 if old_cc is None:
@@ -500,16 +645,34 @@ else:
             self.assertEqual(rc, 0)
 
             report = repo_gym.read_json(state_dir / "runs" / "latest.json")
+            self.assertTrue(report["redacted"])
             sc = report["scorecard"]
             self.assertEqual(sc["validated_count"], 2)
-            self.assertEqual(sc["baseline_passed"], 0)
-            self.assertEqual(sc["treated_passed"], 2)
-            self.assertEqual(sc["verdict"], "IMPROVED")
+            self.assertEqual(sc["total_paired_trials"], 4)
+            self.assertEqual(sc["baseline_trial_passes"], 0)
+            self.assertEqual(sc["treated_trial_passes"], 4)
+            self.assertEqual(sc["verdict"], "TENTATIVE_IMPROVEMENT")  # 4 discordant pairs => p=0.125 > 0.10
+            self.assertEqual(sc["mean_baseline_turns"], 9.0)  # stream-json assistant_turns beats undercounted num_turns=3
+            self.assertEqual(sc["mean_treated_turns"], 4.0)   # stream-json assistant_turns beats undercounted num_turns=2
             for row in report["results"]:
+                self.assertTrue(row["id"].startswith("Task "))
+                self.assertNotIn("title", row)
                 self.assertNotIn(".claude/", row["treated"]["files_edited"])
                 self.assertNotIn("CLAUDE.md", row["treated"]["files_edited"])
             skipped_reasons = {s["reason"] for s in report["skipped"]}
             self.assertIn("SKIPPED_ALREADY_PASSES", skipped_reasons)
+
+            # Unredacted copy exists with full titles
+            unredacted = repo_gym.read_json(state_dir / "runs" / "latest_unredacted.json")
+            self.assertFalse(unredacted["redacted"])
+            self.assertTrue(all(r.get("title") for r in unredacted["results"]))
+
+            # Partial checkpointing & teardown log verified
+            run_dir = state_dir / "runs" / report["run_id"]
+            partial_lines = (run_dir / "partial.jsonl").read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(partial_lines), 8)  # 2 tasks * 2 arms * 2 trials
+            td_lines = teardown_log.read_text(encoding="utf-8").strip().splitlines()
+            self.assertGreaterEqual(len(td_lines), 8)
 
             # 6. Anti-cheat: mock agent that replaces test file still FAILS grading
             rc = repo_gym.main([
