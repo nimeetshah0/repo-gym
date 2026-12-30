@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 
 _GIT_WORKTREE_LOCK = threading.Lock()
 
@@ -655,7 +655,21 @@ def is_bot_item(item: Dict[str, Any]) -> bool:
     return False
 
 
-def is_item_eligible(item: Dict[str, Any], max_files: int, max_diff_lines: int) -> Tuple[bool, str]:
+_E2E_PATH_RE = re.compile(r"(?:^|/)(?:e2e|playwright|cypress)(?:/|$)|\.e2e\.|playwright\.|cypress\.", re.IGNORECASE)
+
+
+def is_e2e_test_path(rel_path: str) -> bool:
+    """Return True if a test path belongs to browser/E2E suites (Playwright/Cypress/e2e/)."""
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    return _E2E_PATH_RE.search(norm) is not None
+
+
+def is_item_eligible(
+    item: Dict[str, Any],
+    max_files: int,
+    max_diff_lines: int,
+    include_e2e: bool = False,
+) -> Tuple[bool, str]:
     if is_bot_item(item):
         return False, "bot_or_chore"
     if not item.get("base_commit") or not item.get("head_commit"):
@@ -674,6 +688,8 @@ def is_item_eligible(item: Dict[str, Any], max_files: int, max_diff_lines: int) 
         return False, "no_prod_files"
     if not test_files:
         return False, "no_test_files"
+    if not include_e2e and all(is_e2e_test_path(f) for f in test_files):
+        return False, "e2e_only_tests"
     title = str(item.get("title", "") or "").strip()
     if len(title) < 8:
         return False, "title_too_short"
@@ -685,6 +701,7 @@ def select_holdout_and_train(
     holdout_count: int = 5,
     max_files: int = 12,
     max_diff_lines: int = 600,
+    include_e2e: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float]:
     """Chronologically split items newest-first into holdout and strictly older train set.
 
@@ -702,7 +719,7 @@ def select_holdout_and_train(
     for item in sorted_items:
         if len(holdout) >= holdout_count:
             break
-        eligible, _ = is_item_eligible(item, max_files=max_files, max_diff_lines=max_diff_lines)
+        eligible, _ = is_item_eligible(item, max_files=max_files, max_diff_lines=max_diff_lines, include_e2e=include_e2e)
         if eligible:
             holdout.append(item)
             holdout_ids.add(str(item.get("id", "")))
@@ -2297,11 +2314,13 @@ def cmd_mine(args: argparse.Namespace) -> int:
         items = _mine_git_commits(repo, limit=args.limit, since_date=since_date)
         source_used = "git"
 
+    include_e2e = bool(getattr(args, "include_e2e", False))
     holdout_raw, train_items, cutoff_ts = select_holdout_and_train(
         items,
         holdout_count=args.holdout_count,
         max_files=args.max_files,
         max_diff_lines=args.max_diff_lines,
+        include_e2e=include_e2e,
     )
 
     # Clear old holdout patches before writing new ones
@@ -2322,6 +2341,10 @@ def cmd_mine(args: argparse.Namespace) -> int:
         files = item.get("files", [])
         prod_files = [f for f in files if classify_path(f) == "prod"]
         test_files = [f for f in files if classify_path(f) == "test"]
+        if not include_e2e:
+            test_files = [f for f in test_files if not is_e2e_test_path(f)]
+        if not test_files:
+            continue
 
         diff_proc = run_cmd(["git", "diff", base, head, "--", *test_files], cwd=repo)
         patch_text = diff_proc.stdout
@@ -3286,6 +3309,7 @@ def _run_single_trial(
     workers_total: int = 1,
     prompt_style: str = "pr",
     diffs_dir: Optional[pathlib.Path] = None,
+    transcripts_dir: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     start = time.monotonic()
     test_cmd = _format_test_cmd(test_cmd_tmpl, task["test_files"])
@@ -3367,6 +3391,18 @@ def _run_single_trial(
             agent_stderr = (exc.stderr or "") if isinstance(exc.stderr, str) else ""
             agent_rc = -1
 
+        transcript_path_str: Optional[str] = None
+        stderr_path_str: Optional[str] = None
+        if transcripts_dir is not None:
+            transcripts_dir.mkdir(parents=True, exist_ok=True)
+            t_file = transcripts_dir / f"{task['id']}-{arm_name}-t{trial_idx}.jsonl"
+            t_file.write_text(agent_stdout, encoding="utf-8")
+            transcript_path_str = str(t_file)
+            if agent_stderr.strip():
+                e_file = transcripts_dir / f"{task['id']}-{arm_name}-t{trial_idx}.stderr.log"
+                e_file.write_text(agent_stderr, encoding="utf-8")
+                stderr_path_str = str(e_file)
+
         parsed = _parse_agent_output(agent_stdout)
 
         # Capture edited files excluding overlaid harness paths
@@ -3445,6 +3481,8 @@ def _run_single_trial(
             "test_log_tail": test_tail,
             "diff_stat": diff_stat_proc.stdout.strip(),
             "diff_path": diff_path_str,
+            "transcript_path": transcript_path_str,
+            "stderr_path": stderr_path_str,
         }
     finally:
         _run_teardown(
@@ -3488,6 +3526,11 @@ def _aggregate_arm_trials(arm_name: str, trials: List[Dict[str, Any]]) -> Dict[s
         "error": last.get("error", ""),
         "trials": trials,
     }
+
+
+def _arm_zero_edit_count(arm: Optional[Dict[str, Any]]) -> int:
+    trials = _arm_trials_list(arm)
+    return sum(1 for t in trials if "files_edited" in t and not t.get("files_edited"))
 
 
 def _redact_report(full_report: Dict[str, Any]) -> Dict[str, Any]:
@@ -3644,6 +3687,12 @@ def render_scorecard_markdown(report: Dict[str, Any]) -> str:
             t_arm = r.get("treated") or {}
             bp = f"{b_arm.get('trials_passed', int(bool(b_arm.get('passed'))))}/{b_arm.get('trials_total', 1)}" if b_arm else "n/a"
             tp = f"{t_arm.get('trials_passed', int(bool(t_arm.get('passed'))))}/{t_arm.get('trials_total', 1)}" if t_arm else "n/a"
+            b_ze = _arm_zero_edit_count(b_arm) if b_arm else 0
+            t_ze = _arm_zero_edit_count(t_arm) if t_arm else 0
+            if b_ze > 0:
+                bp += f" ({b_ze} no-edit)"
+            if t_ze > 0:
+                tp += f" ({t_ze} no-edit)"
             if redacted:
                 lines.append(f"| `{r['id']}` | {bp} | {tp} |")
             else:
@@ -3786,17 +3835,34 @@ def cmd_eval(args: argparse.Namespace) -> int:
     diffs_dir = run_dir / "diffs"
     diffs_dir.mkdir(parents=True, exist_ok=True)
     cal_diffs_dir = run_dir / "calibration_diffs"
+    transcripts_dir = run_dir / "transcripts"
+    transcripts_dir.mkdir(parents=True, exist_ok=True)
+    cal_transcripts_dir = run_dir / "calibration_transcripts"
+
+    drop_always_pass = bool(getattr(args, "drop_always_pass", True))
+    drop_always_fail = bool(getattr(args, "drop_always_fail", False))
+    use_fairness_check = bool(getattr(args, "fairness_check", False))
+    max_cost = float(args.max_cost) if getattr(args, "max_cost", None) is not None else None
 
     calibration_runs = 0
     calibration_no_edit_runs = 0
     calibration_duration_sec = 0.0
     calibration_cost_usd = 0.0
+    fairness_cost_usd = 0.0
+    cumulative_cost_usd = 0.0
+    budget_stopped = False
     consecutive_no_edit_tasks = 0
     stopped_early_setup = False
 
     if not validated:
         for idx, task in enumerate(all_holdout_tasks, start=1):
             if len(validated) >= args.limit:
+                break
+            if max_cost is not None and cumulative_cost_usd >= max_cost:
+                budget_stopped = True
+                stop_b = f"Stopping screening early at ${cumulative_cost_usd:.4f} (reached --max-cost ${max_cost:.2f})."
+                eval_warnings.append(stop_b)
+                log_progress(f"[budget] {stop_b}")
                 break
             if skip_underspec and task.get("underspecified_literals"):
                 lits = task["underspecified_literals"]
@@ -3807,6 +3873,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     "detail": f"Test asserts {len(lits)} exact string(s) absent from prompt & base code.",
                 })
                 continue
+            if use_fairness_check:
+                fc = _check_task_fairness(
+                    repo=repo,
+                    state_dir=state_dir,
+                    task=task,
+                    prompt_style=prompt_style,
+                    claude_cmd=args.claude_cmd,
+                    model=args.model,
+                    empty_mcp_path=empty_mcp_path,
+                    timeout=min(agent_timeout, 120),
+                )
+                if fc.get("cost_usd"):
+                    fairness_cost_usd += float(fc["cost_usd"])
+                    cumulative_cost_usd += float(fc["cost_usd"])
+                if fc["verdict"] == "UNDERSPECIFIED":
+                    log_progress(f"[fairness] Candidate {idx}: SKIPPED_UNFAIR_PROMPT ({fc['reason'][:100]})")
+                    skipped.append({
+                        "id": task["id"],
+                        "reason": "SKIPPED_UNFAIR_PROMPT",
+                        "detail": fc["reason"],
+                    })
+                    continue
             task_label = f"Task {len(validated) + 1}"
             log_progress(f"[preflight] Checking candidate {idx}...")
             status, detail = _run_preflight_task(
@@ -3830,6 +3918,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 cal_passes = 0
                 cal_no_edits = 0
                 for c_idx in range(1, calibrate_k + 1):
+                    if max_cost is not None and cumulative_cost_usd >= max_cost:
+                        budget_stopped = True
+                        break
                     cal_wt = run_wt_root / f"{task['id']}-calibrate-t{c_idx}"
                     cal_res = _run_single_trial(
                         repo=repo,
@@ -3858,16 +3949,24 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         workers_total=1,
                         prompt_style=prompt_style,
                         diffs_dir=cal_diffs_dir,
+                        transcripts_dir=cal_transcripts_dir,
                     )
                     calibration_runs += 1
                     calibration_duration_sec += float(cal_res.get("duration_sec") or 0.0)
                     if cal_res.get("cost_usd") is not None:
-                        calibration_cost_usd += float(cal_res["cost_usd"])
+                        c_val = float(cal_res["cost_usd"])
+                        calibration_cost_usd += c_val
+                        cumulative_cost_usd += c_val
                     if not cal_res.get("files_edited"):
                         cal_no_edits += 1
                         calibration_no_edit_runs += 1
                     if cal_res.get("passed"):
                         cal_passes += 1
+                if budget_stopped:
+                    stop_b = f"Stopping calibration early at ${cumulative_cost_usd:.4f} (reached --max-cost ${max_cost:.2f})."
+                    eval_warnings.append(stop_b)
+                    log_progress(f"[budget] {stop_b}")
+                    break
                 if cal_passes == 0 and cal_no_edits == calibrate_k:
                     consecutive_no_edit_tasks += 1
                     log_progress(
@@ -3894,7 +3993,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         break
                     continue
                 consecutive_no_edit_tasks = 0
-                if cal_passes == calibrate_k:
+                if cal_passes == calibrate_k and drop_always_pass:
                     log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_PASS ({cal_passes}/{calibrate_k})")
                     skipped.append({
                         "id": task["id"],
@@ -3903,14 +4002,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     })
                     continue
                 if cal_passes == 0:
-                    log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_FAIL (0/{calibrate_k})")
-                    skipped.append({
-                        "id": task["id"],
-                        "reason": "SKIPPED_SATURATED_ALWAYS_FAIL",
-                        "detail": f"Baseline failed all {calibrate_k} calibration run(s).",
-                    })
-                    continue
-                log_progress(f"[calibrate] {task_label}: discriminating ({cal_passes}/{calibrate_k} baseline) — using fresh paired trials")
+                    if drop_always_fail:
+                        log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_FAIL (0/{calibrate_k})")
+                        skipped.append({
+                            "id": task["id"],
+                            "reason": "SKIPPED_SATURATED_ALWAYS_FAIL",
+                            "detail": f"Baseline failed all {calibrate_k} calibration run(s) (--drop-always-fail).",
+                        })
+                        continue
+                    log_progress(f"[calibrate] {task_label}: baseline 0/{calibrate_k} — keeping (treated harness may solve it)")
+                else:
+                    log_progress(f"[calibrate] {task_label}: discriminating ({cal_passes}/{calibrate_k} baseline) — using fresh paired trials")
             log_progress(f"[preflight] {task_label}: VALID")
             validated.append((task_label, task))
 
@@ -3940,10 +4042,24 @@ def cmd_eval(args: argparse.Namespace) -> int:
     completed_runs = total_runs - len(pending)
     io_lock = threading.Lock()
     open_mode = "a" if (resume_arg and partial_path.is_file()) else "w"
+    eval_costs_seen: List[float] = []
+    projected_logged = False
+    main_consecutive_no_edits = 0
+    main_no_edit_warned = False
+    proj_threshold = min(4, max(2, total_runs // 4)) if total_runs > 1 else 1
 
     with partial_path.open(open_mode, encoding="utf-8") as partial_fh:
         def _exec_item(item: Tuple[str, Dict[str, Any], str, int], wid: int) -> None:
-            nonlocal completed_runs
+            nonlocal completed_runs, cumulative_cost_usd, budget_stopped, projected_logged
+            nonlocal main_consecutive_no_edits, main_no_edit_warned
+            with io_lock:
+                if max_cost is not None and cumulative_cost_usd >= max_cost:
+                    if not budget_stopped:
+                        budget_stopped = True
+                        stop_b = f"Stopping early at ${cumulative_cost_usd:.4f} (reached --max-cost ${max_cost:.2f}; resume with --resume latest)."
+                        eval_warnings.append(stop_b)
+                        log_progress(f"[budget] {stop_b}")
+                    return
             task_label, task, arm, t_idx = item
             h_files = baseline_files if arm == "baseline" else treated_files
             wt_path = run_wt_root / f"{task['id']}-{arm}-t{t_idx}"
@@ -3974,18 +4090,40 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 workers_total=workers,
                 prompt_style=prompt_style,
                 diffs_dir=diffs_dir,
+                transcripts_dir=transcripts_dir,
             )
             with io_lock:
                 trial_results_map[(task["id"], arm, t_idx)] = trial_res
                 completed_runs += 1
+                if trial_res.get("cost_usd") is not None:
+                    tc = float(trial_res["cost_usd"])
+                    cumulative_cost_usd += tc
+                    eval_costs_seen.append(tc)
+                no_edit_flag = ""
+                if not trial_res.get("files_edited"):
+                    no_edit_flag = " [0 EDITS!]"
+                    main_consecutive_no_edits += 1
+                    if main_consecutive_no_edits >= 3 and not main_no_edit_warned:
+                        main_no_edit_warned = True
+                        ne_msg = f"{main_consecutive_no_edits} consecutive main eval trials edited 0 files — inspect transcripts under {transcripts_dir}."
+                        eval_warnings.append(ne_msg)
+                        log_progress(f"warning: {ne_msg}")
+                else:
+                    main_consecutive_no_edits = 0
                 verdict_lbl = "PASS" if trial_res["passed"] else "FAIL"
                 cost_lbl = f"${trial_res['cost_usd']:.2f}" if trial_res.get("cost_usd") is not None else "n/a"
                 w_lbl = f" [w{wid}]" if workers > 1 else ""
                 log_progress(
-                    f"[{completed_runs}/{total_runs}]{w_lbl} {task_label} (t{t_idx}/{num_trials}) {arm}: {verdict_lbl} | "
+                    f"[{completed_runs}/{total_runs}]{w_lbl} {task_label} (t{t_idx}/{num_trials}) {arm}: {verdict_lbl}{no_edit_flag} | "
                     f"turns={trial_res.get('effective_turns')} tools={trial_res.get('tool_calls')} "
                     f"{trial_res['duration_sec']}s {cost_lbl}"
                 )
+                if not projected_logged and len(eval_costs_seen) >= proj_threshold and completed_runs < total_runs:
+                    projected_logged = True
+                    avg_c = statistics.fmean(eval_costs_seen)
+                    rem_c = avg_c * (total_runs - completed_runs)
+                    est_tot = cumulative_cost_usd + rem_c
+                    log_progress(f"[cost] Avg ${avg_c:.2f}/run -> projected remaining ~${rem_c:.2f} (est. total ~${est_tot:.2f})")
                 partial_fh.write(json.dumps({"task_id": task["id"], "task_label": task_label, **trial_res}) + "\n")
                 partial_fh.flush()
 
@@ -4011,10 +4149,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     results: List[Dict[str, Any]] = []
     for task_label, task in validated:
+        p_used = task.get("ticket_prompt") if (prompt_style == "ticket" and task.get("ticket_prompt")) else task.get("prompt", "")
         row: Dict[str, Any] = {
             "id": task["id"],
             "label": task_label,
             "title": task.get("title", ""),
+            "prompt": p_used,
             "prod_files": task.get("prod_files", []),
             "baseline": None,
             "treated": None,
@@ -4031,10 +4171,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
     scorecard = compute_scorecard(results)
     eval_cost_usd = round(float(scorecard.get("total_cost_usd") or 0.0), 4)
     cal_cost_rounded = round(calibration_cost_usd, 4)
+    fair_cost_rounded = round(fairness_cost_usd, 4)
     scorecard["eval_cost_usd"] = eval_cost_usd
     scorecard["calibration_cost_usd"] = cal_cost_rounded
+    scorecard["fairness_cost_usd"] = fair_cost_rounded
     scorecard["calibration_runs"] = calibration_runs
-    scorecard["total_cost_usd"] = round(eval_cost_usd + cal_cost_rounded, 4)
+    scorecard["total_cost_usd"] = round(eval_cost_usd + cal_cost_rounded + fair_cost_rounded, 4)
     calibration_summary = {
         "runs": calibration_runs,
         "no_edit_runs": calibration_no_edit_runs,
@@ -4057,9 +4199,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "prompt_style": prompt_style,
         "calibrate_baseline": calibrate_k,
         "calibration_summary": calibration_summary,
+        "fairness_check": use_fairness_check,
+        "budget_stopped": budget_stopped,
+        "max_cost_usd": max_cost,
         "warnings": eval_warnings,
         "rule_coverage": rule_coverage,
         "diffs_dir": str(diffs_dir),
+        "transcripts_dir": str(transcripts_dir),
         "allowed_tools": allowed_tools,
         "arms": args.arms,
         "redacted": False,
@@ -4214,13 +4360,12 @@ def _parse_review_json(raw_stdout: str) -> Dict[str, Any]:
     if m:
         try:
             obj = json.loads(m.group(0))
-            w = str(obj.get("winner") or "TIE").upper().strip()
-            if w not in ("A", "B", "TIE"):
-                w = "TIE"
-            return {"winner": w, "reason": str(obj.get("reason") or "")[:300]}
+            w = str(obj.get("winner") or "").upper().strip()
+            if w in ("A", "B", "TIE"):
+                return {"winner": w, "reason": str(obj.get("reason") or "")[:300], "readable": True}
         except ValueError:
             pass
-    return {"winner": "TIE", "reason": "Could not parse reviewer verdict"}
+    return {"winner": "UNREADABLE", "reason": "Unreadable reviewer verdict", "readable": False}
 
 
 def _detect_cli_providers(claude_cmd: str = "claude") -> Dict[str, Optional[str]]:
@@ -4263,33 +4408,111 @@ def _run_prompt_with_provider(
     empty_mcp_path: pathlib.Path,
     model: Optional[str] = None,
     timeout: int = 180,
+    disable_tools: bool = True,
+    clean_cwd: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Run an isolated single-turn read-only prompt on claude, codex, or gemini."""
     env = dict(os.environ)
     env.pop("CLAUDECODE", None)
-    if provider == "codex":
-        cmd = [bin_path, "exec", "--sandbox", "read-only"]
+
+    def _invoke(target_cwd: pathlib.Path) -> subprocess.CompletedProcess[str]:
+        if provider == "codex":
+            cmd = [bin_path, "exec", "--sandbox", "read-only"]
+            if model:
+                cmd.extend(["-m", model])
+            cmd.append(prompt)
+            return run_cmd(cmd, cwd=target_cwd, env=env, timeout=timeout)
+        if provider == "gemini":
+            cmd = [bin_path, "-p", prompt]
+            if model:
+                cmd.extend(["-m", model])
+            return run_cmd(cmd, cwd=target_cwd, env=env, timeout=timeout)
+        cmd = [
+            bin_path, "-p",
+            "--output-format", "json",
+            "--no-session-persistence",
+            "--setting-sources", "" if clean_cwd else "project,local",
+            "--strict-mcp-config",
+            "--mcp-config", str(empty_mcp_path),
+            "--max-turns", "1",
+        ]
+        if disable_tools:
+            cmd.extend(["--tools", ""])
         if model:
-            cmd.extend(["-m", model])
-        cmd.append(prompt)
-        return run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
-    if provider == "gemini":
-        cmd = [bin_path, "-p", prompt]
-        if model:
-            cmd.extend(["-m", model])
-        return run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
-    cmd = [
-        bin_path, "-p",
-        "--output-format", "json",
-        "--no-session-persistence",
-        "--setting-sources", "project,local",
-        "--strict-mcp-config",
-        "--mcp-config", str(empty_mcp_path),
-        "--max-turns", "1",
-    ]
-    if model:
-        cmd.extend(["--model", model])
-    return run_cmd(cmd, cwd=cwd, env=env, timeout=timeout, input_text=prompt)
+            cmd.extend(["--model", model])
+        return run_cmd(cmd, cwd=target_cwd, env=env, timeout=timeout, input_text=prompt)
+
+    if clean_cwd:
+        with tempfile.TemporaryDirectory(prefix="repo-gym-isolated-") as tmp_empty:
+            return _invoke(pathlib.Path(tmp_empty))
+    return _invoke(cwd)
+
+
+def _check_task_fairness(
+    repo: pathlib.Path,
+    state_dir: pathlib.Path,
+    task: Dict[str, Any],
+    prompt_style: str,
+    claude_cmd: str,
+    model: Optional[str],
+    empty_mcp_path: pathlib.Path,
+    timeout: int = 120,
+) -> Dict[str, Any]:
+    """Cached single-turn LLM fairness check: does the prompt fairly specify what the sealed tests assert?"""
+    cache_path = state_dir / "fairness_cache.json"
+    cache: Dict[str, Any] = read_json(cache_path) if cache_path.is_file() else {}
+    cache_key = sha256_text(f"{task.get('id', '')}:{task.get('test_patch_sha256', '')}:{prompt_style}")
+    if cache_key in cache and isinstance(cache[cache_key], dict):
+        cached = dict(cache[cache_key])
+        cached["cached"] = True
+        cached["cost_usd"] = 0.0
+        return cached
+
+    task_prompt = task.get("ticket_prompt") if (prompt_style == "ticket" and task.get("ticket_prompt")) else task.get("prompt", "")
+    patch_text = ""
+    pp = task.get("test_patch_path")
+    if pp and pathlib.Path(str(pp)).is_file():
+        patch_text = pathlib.Path(str(pp)).read_text(encoding="utf-8", errors="replace")[:10000]
+
+    eval_prompt = (
+        "You are checking whether an automated coding benchmark task is FAIR.\n"
+        "Compare the task description below against what the hidden test patch asserts.\n"
+        "Rate `FAIR` if a competent engineer reading the task description and existing repo could reasonably satisfy the tests.\n"
+        "Rate `UNDERSPECIFIED` ONLY if the tests require exact arbitrary wording, undocumented magic values, or hidden requirements absent from the task description.\n\n"
+        'Reply with ONLY a JSON object: {"verdict": "FAIR" | "UNDERSPECIFIED", "reason": "<1 sentence>"}\n\n'
+        f"--- TASK DESCRIPTION ---\n{task_prompt[:4000]}\n\n"
+        f"--- HIDDEN TEST PATCH ---\n{patch_text}\n"
+    )
+    proc = _run_prompt_with_provider(
+        provider="claude",
+        bin_path=claude_cmd,
+        prompt=eval_prompt,
+        cwd=repo,
+        empty_mcp_path=empty_mcp_path,
+        model=model,
+        timeout=timeout,
+        disable_tools=True,
+        clean_cwd=True,
+    )
+    parsed_meta = _parse_agent_output(proc.stdout)
+    cost = float(parsed_meta.get("cost_usd") or 0.0)
+    text = (parsed_meta.get("result_text") or proc.stdout or "").strip()
+    verdict = "FAIR"
+    reason = "Defaulted to FAIR (unreadable fairness response)."
+    m = re.search(r"\{[^{}]*\"verdict\"[^{}]*\}", text, re.DOTALL)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            v = str(obj.get("verdict") or "FAIR").upper().strip()
+            if v in ("FAIR", "UNDERSPECIFIED"):
+                verdict = v
+                reason = str(obj.get("reason") or "")[:240]
+        except ValueError:
+            pass
+    entry = {"verdict": verdict, "reason": reason}
+    cache[cache_key] = entry
+    write_json(cache_path, cache)
+    return {"verdict": verdict, "reason": reason, "cost_usd": cost, "cached": False}
 
 
 def run_blind_review(
@@ -4302,8 +4525,9 @@ def run_blind_review(
     votes: int = 3,
     workers: int = 3,
     providers: Optional[Sequence[str]] = None,
+    max_diff_chars: int = 40000,
 ) -> Dict[str, Any]:
-    """Compare saved baseline vs treated diffs blindly with position-swapped multi-vote judging."""
+    """Compare saved baseline vs treated diffs blindly in clean isolated cwd with task context & multi-vote swapping."""
     if run_id == "latest":
         cand = state_dir / "runs" / "latest_unredacted.json"
         report_path = cand if cand.is_file() else (state_dir / "runs" / "latest.json")
@@ -4315,26 +4539,47 @@ def run_blind_review(
 
     eff_votes = max(1, int(votes))
     eff_workers = max(1, int(workers))
+    eff_max_diff = max(500, int(max_diff_chars))
     slots = _resolve_provider_slots(eff_votes, claude_cmd=claude_cmd, providers=providers)
 
     report = read_json(report_path)
     actual_run_id = str(report.get("run_id") or run_id)
     run_dir = state_dir / "runs" / actual_run_id
+    prompt_style = str(report.get("prompt_style") or "pr")
     empty_mcp_path = state_dir / "empty_mcp.json"
     if not empty_mcp_path.is_file():
         empty_mcp_path.parent.mkdir(parents=True, exist_ok=True)
         empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
 
+    # Load task descriptions from holdout.json (only for blind grading, never authoring)
+    holdout_prompts: Dict[str, str] = {}
+    holdout_path = state_dir / "holdout.json"
+    if holdout_path.is_file():
+        try:
+            ho = read_json(holdout_path)
+            for t in ho.get("tasks") or []:
+                tid = str(t.get("id") or "")
+                if tid:
+                    holdout_prompts[tid] = str(
+                        t.get("ticket_prompt") if (prompt_style == "ticket" and t.get("ticket_prompt")) else t.get("prompt", "")
+                    )
+        except Exception:
+            holdout_prompts = {}
+
     pairs: List[Dict[str, Any]] = []
     treated_wins = 0
     baseline_wins = 0
     ties = 0
+    unreadable_pairs = 0
+    unreadable_votes = 0
+    truncated_pairs = 0
     identical_pairs = 0
     total_cost_usd = 0.0
 
     for row in report.get("results", []):
         task_id = str(row.get("id") or "")
         label = str(row.get("label") or task_id)
+        task_prompt = str(row.get("prompt") or holdout_prompts.get(task_id) or row.get("title") or "").strip()
         b_trials = _arm_trials_list(row.get("baseline"))
         t_trials = _arm_trials_list(row.get("treated"))
         for i in range(min(len(b_trials), len(t_trials))):
@@ -4356,43 +4601,74 @@ def run_blind_review(
                     "trial": i + 1,
                     "winner": "TIE",
                     "identical": True,
+                    "truncated": False,
+                    "baseline_diff_chars": len(b_diff),
+                    "treated_diff_chars": len(t_diff),
                     "votes_total": 0,
                     "votes_treated": 0,
                     "votes_baseline": 0,
                     "votes_tie": 0,
+                    "votes_unreadable": 0,
                     "position_consistent": None,
                     "vote_details": [],
                     "reason": "Byte-identical diffs",
                 })
                 continue
 
+            trunc_b = len(b_diff) > eff_max_diff
+            trunc_t = len(t_diff) > eff_max_diff
+            pair_truncated = trunc_b or trunc_t
+            if pair_truncated:
+                truncated_pairs += 1
+            b_shown = (b_diff[:eff_max_diff] + f"\n... [TRUNCATED: showing {eff_max_diff}/{len(b_diff)} chars]") if trunc_b else b_diff
+            t_shown = (t_diff[:eff_max_diff] + f"\n... [TRUNCATED: showing {eff_max_diff}/{len(t_diff)} chars]") if trunc_t else t_diff
+
             digest = int(sha256_text(f"{actual_run_id}:{task_id}:{i + 1}")[:8], 16)
 
             def _exec_vote(v_idx: int) -> Dict[str, Any]:
                 swap = ((digest + v_idx) % 2) == 1
-                diff_a, diff_b = (t_diff, b_diff) if swap else (b_diff, t_diff)
+                diff_a, diff_b = (t_shown, b_shown) if swap else (b_shown, t_shown)
                 prov_name, prov_bin = slots[v_idx]
+                task_section = f"--- TASK DESCRIPTION ---\n{task_prompt[:4000]}\n\n" if task_prompt else ""
+                trunc_note = "Note: One or both diffs are truncated.\n" if pair_truncated else ""
                 prompt = (
                     "You are a blind senior code reviewer comparing two anonymous candidate patches (Solution A vs Solution B) "
-                    "for the same repository task. Judge correctness, adherence to conventions, error handling, edge cases, "
-                    "and simplicity. Do NOT assume either is better.\n\n"
+                    "for the same repository task. Judge task completeness, correctness, adherence to conventions, error handling, edge cases, "
+                    "and simplicity. Do NOT assume either is better.\n"
+                    f"{trunc_note}\n"
                     "Reply with ONLY a JSON object: {\"winner\": \"A\" | \"B\" | \"TIE\", \"reason\": \"<1 sentence>\"}\n\n"
-                    f"--- SOLUTION A ---\n{diff_a[:12000]}\n\n"
-                    f"--- SOLUTION B ---\n{diff_b[:12000]}\n"
+                    f"{task_section}"
+                    f"--- SOLUTION A ---\n{diff_a}\n\n"
+                    f"--- SOLUTION B ---\n{diff_b}\n"
                 )
-                proc = _run_prompt_with_provider(
-                    provider=prov_name,
-                    bin_path=prov_bin,
-                    prompt=prompt,
-                    cwd=repo,
-                    empty_mcp_path=empty_mcp_path,
-                    model=model,
-                    timeout=timeout,
-                )
-                parsed_meta = _parse_agent_output(proc.stdout)
-                verdict = _parse_review_json(proc.stdout)
+                vote_cost = 0.0
+                verdict: Dict[str, Any] = {"winner": "UNREADABLE", "reason": "No response", "readable": False}
+                for _attempt in range(2):
+                    proc = _run_prompt_with_provider(
+                        provider=prov_name,
+                        bin_path=prov_bin,
+                        prompt=prompt,
+                        cwd=repo,
+                        empty_mcp_path=empty_mcp_path,
+                        model=model,
+                        timeout=timeout,
+                        disable_tools=True,
+                        clean_cwd=True,
+                    )
+                    parsed_meta = _parse_agent_output(proc.stdout)
+                    if parsed_meta.get("cost_usd") is not None:
+                        vote_cost += float(parsed_meta["cost_usd"])
+                    if proc.returncode == 0:
+                        verdict = _parse_review_json(proc.stdout)
+                        if verdict.get("readable"):
+                            break
+                    else:
+                        verdict = {"winner": "UNREADABLE", "reason": f"Judge exited {proc.returncode}", "readable": False}
+
                 raw_w = verdict["winner"]
-                if raw_w == "TIE":
+                if raw_w == "UNREADABLE":
+                    mapped = "UNREADABLE"
+                elif raw_w == "TIE":
                     mapped = "TIE"
                 elif (raw_w == "A" and swap) or (raw_w == "B" and not swap):
                     mapped = "TREATED"
@@ -4404,8 +4680,9 @@ def run_blind_review(
                     "swapped": swap,
                     "raw_winner": raw_w,
                     "winner": mapped,
+                    "readable": bool(verdict.get("readable")),
                     "reason": verdict["reason"],
-                    "cost_usd": parsed_meta.get("cost_usd"),
+                    "cost_usd": vote_cost if vote_cost > 0 else None,
                 }
 
             vote_details: List[Dict[str, Any]] = []
@@ -4421,25 +4698,32 @@ def run_blind_review(
             v_treated = sum(1 for vd in vote_details if vd["winner"] == "TREATED")
             v_baseline = sum(1 for vd in vote_details if vd["winner"] == "BASELINE")
             v_tie = sum(1 for vd in vote_details if vd["winner"] == "TIE")
+            v_unreadable = sum(1 for vd in vote_details if vd["winner"] == "UNREADABLE")
+            unreadable_votes += v_unreadable
             for vd in vote_details:
                 if vd.get("cost_usd") is not None:
                     total_cost_usd += float(vd["cost_usd"])
 
-            majority = (eff_votes // 2) + 1
-            if v_treated > v_baseline and v_treated >= majority:
-                pair_winner = "TREATED"
-                treated_wins += 1
-            elif v_baseline > v_treated and v_baseline >= majority:
-                pair_winner = "BASELINE"
-                baseline_wins += 1
+            valid_votes = eff_votes - v_unreadable
+            if valid_votes <= 0:
+                pair_winner = "UNREADABLE"
+                unreadable_pairs += 1
             else:
-                pair_winner = "TIE"
-                ties += 1
+                majority = (valid_votes // 2) + 1
+                if v_treated > v_baseline and v_treated >= majority:
+                    pair_winner = "TREATED"
+                    treated_wins += 1
+                elif v_baseline > v_treated and v_baseline >= majority:
+                    pair_winner = "BASELINE"
+                    baseline_wins += 1
+                else:
+                    pair_winner = "TIE"
+                    ties += 1
 
             pos_consistent: Optional[bool] = None
-            if eff_votes >= 2:
-                non_swapped = {vd["winner"] for vd in vote_details if not vd["swapped"] and vd["winner"] != "TIE"}
-                swapped = {vd["winner"] for vd in vote_details if vd["swapped"] and vd["winner"] != "TIE"}
+            if valid_votes >= 2:
+                non_swapped = {vd["winner"] for vd in vote_details if not vd["swapped"] and vd["winner"] not in ("TIE", "UNREADABLE")}
+                swapped = {vd["winner"] for vd in vote_details if vd["swapped"] and vd["winner"] not in ("TIE", "UNREADABLE")}
                 if non_swapped and swapped:
                     pos_consistent = (non_swapped == swapped and len(non_swapped) == 1)
                 elif non_swapped or swapped:
@@ -4454,10 +4738,14 @@ def run_blind_review(
                 "trial": i + 1,
                 "winner": pair_winner,
                 "identical": False,
+                "truncated": pair_truncated,
+                "baseline_diff_chars": len(b_diff),
+                "treated_diff_chars": len(t_diff),
                 "votes_total": eff_votes,
                 "votes_treated": v_treated,
                 "votes_baseline": v_baseline,
                 "votes_tie": v_tie,
+                "votes_unreadable": v_unreadable,
                 "position_consistent": pos_consistent,
                 "vote_details": vote_details,
                 "reason": rep_reason,
@@ -4466,9 +4754,13 @@ def run_blind_review(
     review_out = {
         "run_id": actual_run_id,
         "votes_per_pair": eff_votes,
+        "max_diff_chars": eff_max_diff,
         "total_cost_usd": round(total_cost_usd, 4),
         "pairs_reviewed": len(pairs),
         "identical_pairs": identical_pairs,
+        "truncated_pairs": truncated_pairs,
+        "unreadable_pairs": unreadable_pairs,
+        "unreadable_votes": unreadable_votes,
         "treated_wins": treated_wins,
         "baseline_wins": baseline_wins,
         "ties": ties,
@@ -4482,28 +4774,37 @@ def run_blind_review(
 def render_blind_review_markdown(rev: Dict[str, Any]) -> str:
     votes_pp = rev.get("votes_per_pair", 1)
     cost_usd = float(rev.get("total_cost_usd") or 0.0)
+    unred = int(rev.get("unreadable_pairs") or 0)
+    trunc = int(rev.get("truncated_pairs") or 0)
+    unred_s = f" | **Unreadable:** **{unred}**" if unred > 0 else ""
+    trunc_s = f" | **Truncated diffs:** {trunc}" if trunc > 0 else ""
     lines = [
         f"### repo-gym review (Blind A/B Diff Judge — `{rev['run_id']}`)",
         "",
-        f"- **Pairs reviewed:** {rev['pairs_reviewed']} ({rev['identical_pairs']} byte-identical) | **Votes/pair:** {votes_pp} | **Cost:** `${cost_usd:.4f}`",
-        f"- **Treated wins:** **{rev['treated_wins']}** | **Baseline wins:** **{rev['baseline_wins']}** | **Ties:** **{rev['ties']}** (exact sign test p=`{rev['sign_test_p']}`)",
+        f"- **Pairs reviewed:** {rev['pairs_reviewed']} ({rev['identical_pairs']} byte-identical) | **Votes/pair:** {votes_pp} | **Cost:** `${cost_usd:.4f}`{trunc_s}",
+        f"- **Treated wins:** **{rev['treated_wins']}** | **Baseline wins:** **{rev['baseline_wins']}** | **Ties:** **{rev['ties']}**{unred_s} (exact sign test p=`{rev['sign_test_p']}`)",
     ]
     for p in rev.get("pairs", []):
         if p.get("identical"):
             vote_tag = "byte-identical"
+        elif p["winner"] == "UNREADABLE":
+            vote_tag = f"{p.get('votes_unreadable', 0)}/{p.get('votes_total', votes_pp)} unreadable"
         else:
             vt = p.get("votes_treated", 0)
             vb = p.get("votes_baseline", 0)
             vx = p.get("votes_tie", 0)
+            vu = p.get("votes_unreadable", 0)
             tot = p.get("votes_total", votes_pp)
             if p["winner"] == "TREATED" and vt == tot:
                 vote_tag = f"{vt}/{tot} votes"
             elif p["winner"] == "BASELINE" and vb == tot:
                 vote_tag = f"{vb}/{tot} votes"
             else:
-                vote_tag = f"{vt}T/{vb}B/{vx}tie"
+                vote_tag = f"{vt}T/{vb}B/{vx}tie" + (f"/{vu}unred" if vu else "")
             if p.get("position_consistent") is False:
                 vote_tag += ", pos-inconsistent"
+            if p.get("truncated"):
+                vote_tag += ", truncated"
         lines.append(f"- `{p['label']}` (t{p['trial']}): **{p['winner']}** ({vote_tag}) — {p['reason']}")
     return "\n".join(lines)
 
@@ -4522,6 +4823,7 @@ def cmd_review(args: argparse.Namespace) -> int:
         votes=int(getattr(args, "votes", 3) or 3),
         workers=int(getattr(args, "workers", 3) or 3),
         providers=provs,
+        max_diff_chars=int(getattr(args, "max_diff_chars", 40000) or 40000),
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -5392,6 +5694,596 @@ def cmd_guide(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand: probe (Rule-Targeted Micro-Eval)
+# ---------------------------------------------------------------------------
+
+def classify_rule_probe_outcome(
+    baseline_followed: int,
+    treated_followed: int,
+    baseline_violated: int,
+    treated_violated: int,
+    total_trials: int,
+) -> str:
+    """Classify a single rule's measured value from paired baseline vs treated probes."""
+    if total_trials <= 0:
+        return "INCONCLUSIVE"
+    if treated_followed > baseline_followed:
+        return "KEEP"
+    if treated_followed < baseline_followed:
+        return "REGRESSED"
+    if baseline_followed == total_trials and treated_followed == total_trials:
+        return "PRUNE_REDUNDANT"
+    if treated_violated == total_trials:
+        return "REWRITE_INEFFECTIVE"
+    return "INCONCLUSIVE"
+
+
+def _strip_json_fences(text: str) -> str:
+    cleaned = (text or "").strip()
+    lines = cleaned.splitlines()
+    if lines and lines[0].lstrip().startswith("```") and lines[-1].strip().startswith("```"):
+        cleaned = "\n".join(lines[1:-1]).strip()
+    return cleaned
+
+
+def _generate_rule_probes(
+    repo: pathlib.Path,
+    rule_file: str,
+    rule_text: str,
+    globs: Sequence[str],
+    tracked: Sequence[str],
+    probes_per_rule: int,
+    claude_cmd: str,
+    model: Optional[str],
+    empty_mcp_path: pathlib.Path,
+    timeout: int,
+) -> Tuple[List[Dict[str, Any]], float]:
+    """Generate realistic coding tasks designed to trigger a rule WITHOUT hinting at it."""
+    matched_files = [
+        f for f in tracked
+        if classify_path(f) == "prod" and any(glob_matches_any(g, [f]) for g in globs)
+    ][:3]
+    if not matched_files:
+        matched_files = [f for f in tracked if classify_path(f) == "prod"][:3]
+
+    snippets: List[str] = []
+    for rel in matched_files:
+        p = repo / rel
+        if p.is_file():
+            try:
+                head_txt = "\n".join(p.read_text(encoding="utf-8", errors="ignore").splitlines()[:40])
+                snippets.append(f"### `{rel}`\n```\n{head_txt}\n```")
+            except OSError:
+                continue
+
+    prompt = (
+        f"You are designing {max(1, probes_per_rule)} realistic, concise coding task(s) to evaluate whether a coding agent "
+        "naturally follows the repository rule below.\n"
+        "CRITICAL: The task `prompt` must NEVER mention, quote, or hint at the rule — write it like a normal feature/bugfix ticket "
+        "that naturally exercises the exact code path where violating the rule is likely.\n\n"
+        f"## Target Rule (`{rule_file}`)\n{rule_text[:3000]}\n\n"
+        f"## Grounding Files\n" + ("\n\n".join(snippets) if snippets else "(none)") + "\n\n"
+        "Reply with ONLY a JSON array of objects:\n"
+        '[{"prompt": "<natural ticket prompt>", "target_files": ["src/..."], '
+        '"rule_summary": "<1 line>", "adherence_rubric": "<exact pass/fail check for grading the diff>"}]\n'
+    )
+    proc = _run_prompt_with_provider(
+        provider="claude",
+        bin_path=claude_cmd,
+        prompt=prompt,
+        cwd=repo,
+        empty_mcp_path=empty_mcp_path,
+        model=model,
+        timeout=min(timeout, 120),
+        disable_tools=True,
+        clean_cwd=True,
+    )
+    parsed_meta = _parse_agent_output(proc.stdout)
+    cost = float(parsed_meta.get("cost_usd") or 0.0)
+    raw = _strip_json_fences(parsed_meta.get("result_text") or proc.stdout or "")
+    items: List[Any] = []
+    try:
+        loaded = json.loads(raw)
+        if isinstance(loaded, list):
+            items = loaded
+    except ValueError:
+        m = re.search(r"\[[\s\S]*\]", raw)
+        if m:
+            try:
+                loaded = json.loads(m.group(0))
+                if isinstance(loaded, list):
+                    items = loaded
+            except ValueError:
+                items = []
+
+    out: List[Dict[str, Any]] = []
+    for idx, it in enumerate(items[: max(1, probes_per_rule)], start=1):
+        if not isinstance(it, dict):
+            continue
+        p_txt = str(it.get("prompt") or "").strip()
+        if not p_txt:
+            continue
+        out.append({
+            "id": f"{pathlib.Path(rule_file).stem}-p{idx}",
+            "rule_file": rule_file,
+            "prompt": p_txt[:3000],
+            "target_files": [str(x) for x in (it.get("target_files") or matched_files[:2]) if str(x).strip()],
+            "rule_summary": str(it.get("rule_summary") or pathlib.Path(rule_file).stem)[:200],
+            "adherence_rubric": str(it.get("adherence_rubric") or rule_text[:400])[:600],
+        })
+    return out, cost
+
+
+def _grade_probe_adherence(
+    repo: pathlib.Path,
+    probe: Dict[str, Any],
+    diff_text: str,
+    files_edited: Sequence[str],
+    claude_cmd: str,
+    model: Optional[str],
+    empty_mcp_path: pathlib.Path,
+    timeout: int,
+    max_diff_chars: int = 40000,
+) -> Dict[str, Any]:
+    """Grade whether a candidate patch followed or violated a targeted rule rubric."""
+    if not files_edited or not (diff_text or "").strip():
+        return {
+            "verdict": "NO_EDITS",
+            "quote": "",
+            "reason": "Agent made 0 file edits.",
+            "truncated": False,
+            "cost_usd": 0.0,
+        }
+
+    truncated = len(diff_text) > max_diff_chars
+    shown_diff = (
+        diff_text[:max_diff_chars] + f"\n... [TRUNCATED: showing {max_diff_chars}/{len(diff_text)} chars]"
+        if truncated else diff_text
+    )
+    prompt = (
+        "You are grading whether a candidate code patch followed a specific repository rule rubric.\n"
+        "Judge strictly from the diff below. Quote exact verbatim diff evidence when possible.\n"
+        'Reply with ONLY a JSON object: {"verdict": "FOLLOWED" | "VIOLATED", "quote": "<verbatim line>", "reason": "<1 sentence>"}\n\n'
+        f"--- TASK ---\n{probe.get('prompt', '')}\n\n"
+        f"--- RULE RUBRIC ---\n{probe.get('adherence_rubric', '')}\n\n"
+        f"--- DIFF ---\n{shown_diff}\n"
+    )
+    cost = 0.0
+    for _attempt in range(2):
+        proc = _run_prompt_with_provider(
+            provider="claude",
+            bin_path=claude_cmd,
+            prompt=prompt,
+            cwd=repo,
+            empty_mcp_path=empty_mcp_path,
+            model=model,
+            timeout=min(timeout, 120),
+            disable_tools=True,
+            clean_cwd=True,
+        )
+        parsed_meta = _parse_agent_output(proc.stdout)
+        if parsed_meta.get("cost_usd") is not None:
+            cost += float(parsed_meta["cost_usd"])
+        raw = _strip_json_fences(parsed_meta.get("result_text") or proc.stdout or "")
+        m = re.search(r"\{[^{}]*\"verdict\"[^{}]*\}", raw, re.DOTALL)
+        if proc.returncode == 0 and m:
+            try:
+                obj = json.loads(m.group(0))
+                v = str(obj.get("verdict") or "").upper().strip()
+                if v in ("FOLLOWED", "VIOLATED"):
+                    return {
+                        "verdict": v,
+                        "quote": str(obj.get("quote") or "")[:200],
+                        "reason": str(obj.get("reason") or "")[:260],
+                        "truncated": truncated,
+                        "cost_usd": cost,
+                    }
+            except ValueError:
+                pass
+    return {
+        "verdict": "UNREADABLE",
+        "quote": "",
+        "reason": "Unreadable adherence grading response.",
+        "truncated": truncated,
+        "cost_usd": cost,
+    }
+
+
+def _run_probe_trial(
+    repo: pathlib.Path,
+    wt_path: pathlib.Path,
+    probe: Dict[str, Any],
+    arm_name: str,
+    trial_idx: int,
+    harness_files: Dict[str, bytes],
+    head_sha: str,
+    test_cmd: Optional[str],
+    setup_cmd: Optional[str],
+    teardown_cmd: Optional[str],
+    claude_cmd: str,
+    max_turns: int,
+    timeout: int,
+    permission_mode: str,
+    allowed_tools: Optional[str],
+    model: Optional[str],
+    isolation: str,
+    isolate_claude: bool,
+    empty_mcp_path: pathlib.Path,
+    diffs_dir: pathlib.Path,
+    transcripts_dir: pathlib.Path,
+    max_diff_chars: int,
+) -> Dict[str, Any]:
+    start = time.monotonic()
+    hook_env = dict(os.environ)
+    try:
+        _create_sandbox(repo, wt_path, head_sha, isolation=isolation)
+        overlaid = _overlay_harness(wt_path, harness_files)
+        if setup_cmd:
+            s_proc = run_shell(setup_cmd, cwd=wt_path, env=hook_env, timeout=min(timeout, 300))
+            if s_proc.returncode != 0:
+                return {
+                    "probe_id": probe["id"],
+                    "arm": arm_name,
+                    "trial": trial_idx,
+                    "verdict": "SETUP_FAILED",
+                    "reason": (s_proc.stderr or s_proc.stdout).strip()[-300:],
+                    "files_edited": [],
+                    "tests_passed": None,
+                    "cost_usd": 0.0,
+                    "duration_sec": round(time.monotonic() - start, 2),
+                }
+
+        cmd: List[str] = [
+            claude_cmd, "-p",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--max-turns", str(max_turns),
+            "--permission-mode", permission_mode,
+        ]
+        if isolate_claude:
+            cmd.extend([
+                "--setting-sources", "project,local",
+                "--strict-mcp-config",
+                "--mcp-config", str(empty_mcp_path),
+            ])
+        if allowed_tools:
+            cmd.extend(["--allowedTools", allowed_tools])
+        if model:
+            cmd.extend(["--model", model])
+        env = dict(os.environ)
+        env.pop("CLAUDECODE", None)
+        env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
+        a_proc = run_cmd(cmd, cwd=wt_path, env=env, timeout=timeout, input_text=probe["prompt"])
+
+        transcripts_dir.mkdir(parents=True, exist_ok=True)
+        t_path = transcripts_dir / f"{probe['id']}-{arm_name}-t{trial_idx}.jsonl"
+        t_path.write_text(a_proc.stdout, encoding="utf-8")
+        if a_proc.stderr.strip():
+            (transcripts_dir / f"{probe['id']}-{arm_name}-t{trial_idx}.stderr.log").write_text(a_proc.stderr, encoding="utf-8")
+
+        parsed = _parse_agent_output(a_proc.stdout)
+        agent_cost = float(parsed.get("cost_usd") or 0.0)
+
+        st_proc = run_cmd(["git", "status", "--porcelain"], cwd=wt_path)
+        edited_files: List[str] = []
+        for line in st_proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            fpath = line[3:].strip()
+            if " -> " in fpath:
+                fpath = fpath.split(" -> ", 1)[1].strip()
+            fpath_norm = fpath.replace("\\", "/")
+            if fpath_norm in overlaid or is_harness_path(fpath_norm):
+                continue
+            edited_files.append(fpath_norm)
+
+        diff_text = _capture_sandbox_diff(wt_path, overlaid)
+        diffs_dir.mkdir(parents=True, exist_ok=True)
+        diff_file = diffs_dir / f"{probe['id']}-{arm_name}-t{trial_idx}.patch"
+        diff_file.write_text(diff_text, encoding="utf-8")
+
+        tests_passed: Optional[bool] = None
+        if test_cmd:
+            test_res = run_shell(test_cmd, cwd=wt_path, env=hook_env, timeout=min(timeout, 300))
+            tests_passed = (test_res.returncode == 0)
+
+        grade = _grade_probe_adherence(
+            repo=repo,
+            probe=probe,
+            diff_text=diff_text,
+            files_edited=edited_files,
+            claude_cmd=claude_cmd,
+            model=model,
+            empty_mcp_path=empty_mcp_path,
+            timeout=timeout,
+            max_diff_chars=max_diff_chars,
+        )
+        return {
+            "probe_id": probe["id"],
+            "rule_file": probe["rule_file"],
+            "arm": arm_name,
+            "trial": trial_idx,
+            "verdict": grade["verdict"],
+            "quote": grade["quote"],
+            "reason": grade["reason"],
+            "truncated": grade.get("truncated", False),
+            "files_edited": sorted(set(edited_files)),
+            "tests_passed": tests_passed,
+            "diff_path": str(diff_file),
+            "transcript_path": str(t_path),
+            "agent_cost_usd": round(agent_cost, 4),
+            "judge_cost_usd": round(float(grade.get("cost_usd") or 0.0), 4),
+            "cost_usd": round(agent_cost + float(grade.get("cost_usd") or 0.0), 4),
+            "duration_sec": round(time.monotonic() - start, 2),
+        }
+    finally:
+        _run_teardown(teardown_cmd, wt_path, timeout=min(timeout, 120), task_label=probe["id"], arm_name=arm_name, trial_idx=trial_idx)
+        _remove_sandbox(repo, wt_path, isolation=isolation)
+
+
+def run_probe(
+    repo: pathlib.Path,
+    state_dir: pathlib.Path,
+    rules: Optional[Sequence[str]] = None,
+    probes_file: Optional[str] = None,
+    max_rules: int = 8,
+    probes_per_rule: int = 1,
+    trials: int = 1,
+    workers: int = 2,
+    test_cmd: Optional[str] = None,
+    setup_cmd: Optional[str] = None,
+    teardown_cmd: Optional[str] = None,
+    max_turns: int = 20,
+    timeout: int = 300,
+    max_cost: Optional[float] = None,
+    max_diff_chars: int = 40000,
+    claude_cmd: str = "claude",
+    model: Optional[str] = None,
+    permission_mode: str = "acceptEdits",
+    allowed_tools: Optional[str] = None,
+    isolation: str = "archive",
+    isolate_claude: bool = True,
+) -> Dict[str, Any]:
+    """Run rule-targeted micro-eval probes comparing baseline vs treated harness adherence."""
+    head_sha = git_resolve_rev(repo, "HEAD")
+    if not head_sha:
+        raise RepoGymError("Repository has no HEAD commit.", code="NO_HEAD")
+
+    run_id = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    probe_dir = state_dir / "probes" / run_id
+    diffs_dir = probe_dir / "diffs"
+    transcripts_dir = probe_dir / "transcripts"
+    wt_root = state_dir / "probe_worktrees" / run_id
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    empty_mcp_path = state_dir / "empty_mcp.json"
+    if not empty_mcp_path.is_file():
+        empty_mcp_path.parent.mkdir(parents=True, exist_ok=True)
+        empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
+
+    baseline_files = _load_backup_harness(state_dir)
+    treated_files = collect_harness_files(repo)
+    tracked = git_tracked_files(repo)
+    gen_cost = 0.0
+    probes: List[Dict[str, Any]] = []
+
+    if probes_file:
+        raw_probes = read_json(pathlib.Path(probes_file))
+        if isinstance(raw_probes, list):
+            for idx, p in enumerate(raw_probes, start=1):
+                if isinstance(p, dict) and p.get("prompt") and p.get("rule_file"):
+                    probes.append({
+                        "id": str(p.get("id") or f"probe-{idx}"),
+                        "rule_file": str(p["rule_file"]),
+                        "prompt": str(p["prompt"]),
+                        "target_files": list(p.get("target_files") or []),
+                        "rule_summary": str(p.get("rule_summary") or pathlib.Path(str(p["rule_file"])).stem),
+                        "adherence_rubric": str(p.get("adherence_rubric") or ""),
+                    })
+    else:
+        if rules:
+            rule_map: Dict[str, List[str]] = {}
+            for r in rules:
+                rel = r.replace("\\", "/").lstrip("./")
+                p = repo / rel
+                if p.is_file():
+                    fm, _b, err = parse_simple_frontmatter(p.read_text(encoding="utf-8", errors="replace"))
+                    if err or not fm or "paths" not in fm:
+                        pats = ["**"]
+                    else:
+                        rp = fm["paths"]
+                        pats = [rp] if isinstance(rp, str) else [str(x) for x in rp]
+                    rule_map[rel] = pats
+        else:
+            rule_map = _changed_rule_files(repo, state_dir)
+
+        for r_rel, r_globs in list(sorted(rule_map.items()))[: max(1, int(max_rules))]:
+            r_path = repo / r_rel
+            if not r_path.is_file():
+                continue
+            r_text = r_path.read_text(encoding="utf-8", errors="replace")
+            gen, g_cost = _generate_rule_probes(
+                repo=repo,
+                rule_file=r_rel,
+                rule_text=r_text,
+                globs=r_globs,
+                tracked=tracked,
+                probes_per_rule=probes_per_rule,
+                claude_cmd=claude_cmd,
+                model=model,
+                empty_mcp_path=empty_mcp_path,
+                timeout=timeout,
+            )
+            gen_cost += g_cost
+            probes.extend(gen)
+
+    write_json(probe_dir / "probes.json", {"probes": probes})
+
+    cumulative_cost = gen_cost
+    budget_stopped = False
+    eff_trials = max(1, int(trials))
+    eff_workers = max(1, int(workers))
+    jobs: List[Tuple[Dict[str, Any], str, int]] = []
+    for pr in probes:
+        for arm in ("baseline", "treated"):
+            for t_idx in range(1, eff_trials + 1):
+                jobs.append((pr, arm, t_idx))
+
+    trial_results: List[Dict[str, Any]] = []
+    cost_lock = threading.Lock()
+
+    def _run_job(job: Tuple[Dict[str, Any], str, int]) -> Optional[Dict[str, Any]]:
+        nonlocal cumulative_cost, budget_stopped
+        pr, arm, t_idx = job
+        with cost_lock:
+            if max_cost is not None and cumulative_cost >= max_cost:
+                budget_stopped = True
+                return None
+        h_files = baseline_files if arm == "baseline" else treated_files
+        wt_path = wt_root / f"{pr['id']}-{arm}-t{t_idx}"
+        res = _run_probe_trial(
+            repo=repo,
+            wt_path=wt_path,
+            probe=pr,
+            arm_name=arm,
+            trial_idx=t_idx,
+            harness_files=h_files,
+            head_sha=head_sha,
+            test_cmd=test_cmd,
+            setup_cmd=setup_cmd,
+            teardown_cmd=teardown_cmd,
+            claude_cmd=claude_cmd,
+            max_turns=max_turns,
+            timeout=timeout,
+            permission_mode=permission_mode,
+            allowed_tools=allowed_tools,
+            model=model,
+            isolation=isolation,
+            isolate_claude=isolate_claude,
+            empty_mcp_path=empty_mcp_path,
+            diffs_dir=diffs_dir,
+            transcripts_dir=transcripts_dir,
+            max_diff_chars=max_diff_chars,
+        )
+        with cost_lock:
+            cumulative_cost += float(res.get("cost_usd") or 0.0)
+        return res
+
+    if eff_workers <= 1 or len(jobs) <= 1:
+        for jb in jobs:
+            r_one = _run_job(jb)
+            if r_one is not None:
+                trial_results.append(r_one)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, len(jobs))) as ex:
+            futs = [ex.submit(_run_job, jb) for jb in jobs]
+            for fut in futs:
+                r_one = fut.result()
+                if r_one is not None:
+                    trial_results.append(r_one)
+
+    # Aggregate per rule
+    by_rule: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+    for tr in trial_results:
+        by_rule[str(tr.get("rule_file") or "")].append(tr)
+
+    rule_summaries: List[Dict[str, Any]] = []
+    for r_file in sorted(by_rule.keys()):
+        rows = by_rule[r_file]
+        b_rows = [r for r in rows if r["arm"] == "baseline"]
+        t_rows = [r for r in rows if r["arm"] == "treated"]
+        b_fol = sum(1 for r in b_rows if r["verdict"] == "FOLLOWED")
+        t_fol = sum(1 for r in t_rows if r["verdict"] == "FOLLOWED")
+        b_vio = sum(1 for r in b_rows if r["verdict"] == "VIOLATED")
+        t_vio = sum(1 for r in t_rows if r["verdict"] == "VIOLATED")
+        pair_n = min(len(b_rows), len(t_rows))
+        outcome = classify_rule_probe_outcome(b_fol, t_fol, b_vio, t_vio, pair_n)
+        rule_summaries.append({
+            "rule_file": r_file,
+            "outcome": outcome,
+            "pairs": pair_n,
+            "baseline_followed": b_fol,
+            "treated_followed": t_fol,
+            "baseline_violated": b_vio,
+            "treated_violated": t_vio,
+            "trials": rows,
+        })
+
+    out = {
+        "version": VERSION,
+        "run_id": run_id,
+        "repo": str(repo),
+        "probes_count": len(probes),
+        "generation_cost_usd": round(gen_cost, 4),
+        "total_cost_usd": round(cumulative_cost, 4),
+        "budget_stopped": budget_stopped,
+        "counts": dict(collections.Counter(rs["outcome"] for rs in rule_summaries)),
+        "rules": rule_summaries,
+        "diffs_dir": str(diffs_dir),
+        "transcripts_dir": str(transcripts_dir),
+    }
+    write_json(probe_dir / "report.json", out)
+    write_json(state_dir / "probes" / "latest.json", out)
+    return out
+
+
+def render_probe_markdown(data: Dict[str, Any]) -> str:
+    lines = [
+        f"### repo-gym probe (Rule-Targeted Micro-Eval — `{data['run_id']}`)",
+        "",
+        f"- **Probes:** {data['probes_count']} | **Total cost:** `${data.get('total_cost_usd', 0.0):.4f}`"
+        + (" (**budget stopped**)" if data.get("budget_stopped") else ""),
+    ]
+    rules = data.get("rules") or []
+    if not rules:
+        lines.append("\nNo rule probes ran.")
+        return "\n".join(lines)
+    lines.extend([
+        "",
+        "| Rule | Outcome | Baseline Followed | Treated Followed |",
+        "| :--- | :--- | :---: | :---: |",
+    ])
+    for rs in rules:
+        lines.append(
+            f"| `{rs['rule_file']}` | **{rs['outcome']}** | {rs['baseline_followed']}/{rs['pairs']} | {rs['treated_followed']}/{rs['pairs']} |"
+        )
+    return "\n".join(lines)
+
+
+def cmd_probe(args: argparse.Namespace) -> int:
+    repo = pathlib.Path(args.repo).resolve()
+    state_dir = resolve_state_dir(repo, args.state_dir)
+    res = run_probe(
+        repo=repo,
+        state_dir=state_dir,
+        rules=args.rules,
+        probes_file=args.probes_file,
+        max_rules=int(args.max_rules),
+        probes_per_rule=int(args.probes_per_rule),
+        trials=int(args.trials),
+        workers=int(args.workers),
+        test_cmd=args.test_cmd,
+        setup_cmd=args.setup_cmd,
+        teardown_cmd=args.teardown_cmd,
+        max_turns=int(args.max_turns),
+        timeout=int(args.timeout),
+        max_cost=float(args.max_cost) if args.max_cost is not None else None,
+        max_diff_chars=int(args.max_diff_chars),
+        claude_cmd=str(args.claude_cmd),
+        model=args.model,
+        permission_mode=str(args.permission_mode),
+        allowed_tools=args.allowed_tools,
+        isolation=str(args.isolation),
+        isolate_claude=bool(args.isolate_claude),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(render_probe_markdown(res))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Argument Parser & Entry Point
 # ---------------------------------------------------------------------------
 
@@ -5432,6 +6324,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--max-files", type=int, default=12)
     p_mine.add_argument("--max-diff-lines", type=int, default=600)
     p_mine.add_argument("--max-prompt-chars", type=int, default=3000, help="Maximum body length in characters for mined PR/ticket prompts (default: 3000).")
+    p_mine.add_argument("--include-e2e", action="store_true", help="Include browser/E2E-only test PRs (Playwright/Cypress/e2e/) in holdout selection.")
     p_mine.add_argument("--learnings-dir", default=None, help="Optional directory of markdown review-bot learnings.")
     p_mine.add_argument("--learnings-repo", default=None, help="Override target repo name(s) (comma-separated or '*').")
     p_mine.add_argument("--max-learnings", type=int, default=60, help="Max detailed learnings included in train_digest.md.")
@@ -5469,7 +6362,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--skip-underspecified", action="store_true", help="Skip tasks whose tests assert exact prose strings missing from prompt/base.")
     p_eval.add_argument("--prefer-rule-covered", dest="prefer_rule_covered", action="store_true", default=True, help="Prioritize tasks touching changed .claude/rules/ files.")
     p_eval.add_argument("--no-prefer-rule-covered", dest="prefer_rule_covered", action="store_false")
-    p_eval.add_argument("--calibrate-baseline", type=int, default=0, help="Pre-screen tasks with K baseline runs and drop saturated 0/K or K/K tasks (fresh trials used for A/B).")
+    p_eval.add_argument("--calibrate-baseline", type=int, default=0, help="Pre-screen tasks with K baseline runs (fresh trials used for A/B).")
+    p_eval.add_argument("--drop-always-pass", dest="drop_always_pass", action="store_true", default=True, help="Skip tasks where baseline passed K/K calibration runs (default: on).")
+    p_eval.add_argument("--no-drop-always-pass", dest="drop_always_pass", action="store_false")
+    p_eval.add_argument("--drop-always-fail", action="store_true", help="Also skip tasks where baseline failed 0/K calibration runs (default: off — keeps tasks only new rules may solve).")
+    p_eval.add_argument("--fairness-check", action="store_true", help="Run cached LLM fairness check before replaying each holdout task.")
+    p_eval.add_argument("--max-cost", type=float, default=None, help="Stop cleanly when cumulative cost (USD) reaches this limit (resumable via --resume latest).")
     p_eval.add_argument("--fail-fast-setup", dest="fail_fast_setup", action="store_true", default=True, help="Stop calibration early after 3 consecutive zero-edit tasks.")
     p_eval.add_argument("--no-fail-fast-setup", dest="fail_fast_setup", action="store_false")
     p_eval.add_argument("--blind-review", action="store_true", help="Run blind A/B diff review after eval finishes.")
@@ -5515,9 +6413,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--votes", type=int, default=3, help="Number of independent position-swapped judge votes per pair (default: 3).")
     p_rev.add_argument("--workers", type=int, default=3, help="Parallel judge workers (default: 3).")
     p_rev.add_argument("--providers", default=None, help="Optional comma-separated judge providers (auto|claude|codex|gemini).")
+    p_rev.add_argument("--max-diff-chars", type=int, default=40000, help="Max chars per diff shown to blind reviewer (default: 40000).")
     p_rev.add_argument("--json", action="store_true")
     p_rev.add_argument("--markdown", action="store_true")
     p_rev.set_defaults(func=cmd_review)
+
+    p_prb = sub.add_parser("probe", help="Rule-targeted micro-eval: test whether each new rule changes model behavior (KEEP / PRUNE_REDUNDANT / REWRITE_INEFFECTIVE).")
+    p_prb.add_argument("--repo", default=".")
+    p_prb.add_argument("--state-dir", default=None)
+    p_prb.add_argument("--rules", nargs="*", default=None, help="Explicit .claude/rules/*.md paths (default: changed rules vs snapshot).")
+    p_prb.add_argument("--probes-file", default=None, help="Optional JSON file of pre-written probes.")
+    p_prb.add_argument("--max-rules", type=int, default=8)
+    p_prb.add_argument("--probes-per-rule", type=int, default=1)
+    p_prb.add_argument("--trials", type=int, default=1)
+    p_prb.add_argument("--workers", type=int, default=2)
+    p_prb.add_argument("--test-cmd", default=None)
+    p_prb.add_argument("--setup-cmd", default=None)
+    p_prb.add_argument("--teardown-cmd", default=None)
+    p_prb.add_argument("--max-turns", type=int, default=20)
+    p_prb.add_argument("--timeout", type=int, default=300)
+    p_prb.add_argument("--max-cost", type=float, default=None)
+    p_prb.add_argument("--max-diff-chars", type=int, default=40000)
+    p_prb.add_argument("--claude-cmd", default="claude")
+    p_prb.add_argument("--model", default=None)
+    p_prb.add_argument("--permission-mode", default="acceptEdits")
+    p_prb.add_argument("--allowed-tools", default=None)
+    p_prb.add_argument("--isolation", choices=["archive", "worktree"], default="archive")
+    p_prb.add_argument("--isolate-claude", dest="isolate_claude", action="store_true", default=True)
+    p_prb.add_argument("--no-isolate-claude", dest="isolate_claude", action="store_false")
+    p_prb.add_argument("--json", action="store_true")
+    p_prb.add_argument("--markdown", action="store_true")
+    p_prb.set_defaults(func=cmd_probe)
 
     p_syn = sub.add_parser("synthesize", help="Offline multi-tree rule synthesis (dual from-scratch/review + rare-critical rescue).")
     p_syn.add_argument("--repo", default=".")

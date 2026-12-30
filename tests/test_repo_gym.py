@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.6.0", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.7.0", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -1536,6 +1536,213 @@ class TestV050Features(unittest.TestCase):
             md = repo_gym.render_synthesis_markdown(res)
             self.assertIn("KEEP_RARE_CRITICAL", md)
             self.assertIn("DROP_NUDGE_BLOAT", md)
+
+    def test_v070_blind_review_bugs_fixed_unreadable_truncation_task_prompt_and_clean_cwd(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            run_dir = state_dir / "runs" / "r1"
+            diffs_dir = run_dir / "diffs"
+            repo.mkdir()
+            diffs_dir.mkdir(parents=True)
+            (repo / "CLAUDE.md").write_text("SECRET_HARNESS_MARKER\n", encoding="utf-8")
+
+            b_diff = diffs_dir / "b.diff"
+            t_diff = diffs_dir / "t.diff"
+            b_diff.write_text("+ " + ("a" * 800) + "\n", encoding="utf-8")
+            t_diff.write_text("+ " + ("b" * 800) + "\n", encoding="utf-8")
+            rep = {
+                "run_id": "r1",
+                "results": [{
+                    "id": "t1",
+                    "label": "Task 1",
+                    "prompt": "TASK_DESC_UNIQUE_MARKER: mask customer email in logs.",
+                    "baseline": {"passed": False, "trials": [{"diff_path": str(b_diff)}]},
+                    "treated": {"passed": True, "trials": [{"diff_path": str(t_diff)}]},
+                }],
+            }
+            (run_dir / "report_unredacted.json").write_text(json.dumps(rep), encoding="utf-8")
+
+            # Mock judge verifies --tools "", empty cwd (no CLAUDE.md), task description present,
+            # and returns unreadable prose so retry + UNREADABLE verdict are exercised.
+            mock_bad = pathlib.Path(tmp) / "mock_bad_judge.py"
+            mock_bad.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "prompt = sys.stdin.read()\n"
+                "assert '--tools' in args and args[args.index('--tools') + 1] == '', args\n"
+                "assert not pathlib.Path('CLAUDE.md').exists(), 'judge ran inside repo!'\n"
+                "assert 'TASK_DESC_UNIQUE_MARKER' in prompt, 'missing task prompt!'\n"
+                "assert 'TRUNCATED:' in prompt, 'missing truncation note!'\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':'I tried to use a tool and failed'}))\n",
+                encoding="utf-8",
+            )
+            mock_bad.chmod(0o755)
+
+            rev = repo_gym.run_blind_review(
+                repo, state_dir, run_id="r1", claude_cmd=str(mock_bad), votes=2, workers=1, max_diff_chars=500,
+            )
+            self.assertEqual(rev["unreadable_pairs"], 1)
+            self.assertEqual(rev["ties"], 0)
+            self.assertEqual(rev["truncated_pairs"], 1)
+            self.assertEqual(rev["pairs"][0]["winner"], "UNREADABLE")
+            self.assertTrue(rev["pairs"][0]["truncated"])
+            # Each vote retried once => 4 attempts * $0.01 = $0.04
+            self.assertAlmostEqual(rev["total_cost_usd"], 0.04, places=4)
+            md = repo_gym.render_blind_review_markdown(rev)
+            self.assertIn("Unreadable:", md)
+            self.assertIn("Truncated diffs:", md)
+
+    def test_v070_eval_safe_calibration_transcripts_e2e_skip_fairness_and_max_cost(self) -> None:
+        # 1. E2E-only PRs skipped by default, allowed with include_e2e=True
+        e2e_item = {
+            "id": "pr-99",
+            "title": "fix checkout flow button",
+            "base_commit": "aaa",
+            "head_commit": "bbb",
+            "additions": 20,
+            "deletions": 5,
+            "files": ["src/checkout.tsx", "e2e/checkout.spec.ts"],
+        }
+        ok_def, reason_def = repo_gym.is_item_eligible(e2e_item, max_files=12, max_diff_lines=600)
+        self.assertFalse(ok_def)
+        self.assertEqual(reason_def, "e2e_only_tests")
+        ok_inc, _ = repo_gym.is_item_eligible(e2e_item, max_files=12, max_diff_lines=600, include_e2e=True)
+        self.assertTrue(ok_inc)
+
+        # 2. Safe calibration keeps 0/K baseline tasks when edits were made, saves transcripts,
+        # caches --fairness-check, and respects --max-cost
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "src" / "app.py").write_text("def val():\n    return 0\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(val(), 0)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+            (repo / "src" / "app.py").write_text("def val():\n    return 42\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(val(), 42)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "fix: return 42 from val", "2026-01-02T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            repo_gym.main([
+                "mine", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--source", "git", "--holdout-count", "1",
+            ])
+            (repo / "CLAUDE.md").write_text("Return 42 from val().\n", encoding="utf-8")
+
+            mock_claude = pathlib.Path(tmp) / "mock_claude.py"
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'benchmark task is FAIR' in prompt:\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.05,'result':json.dumps({'verdict':'FAIR','reason':'clear task'})}))\n"
+                "    sys.exit(0)\n"
+                "if pathlib.Path('CLAUDE.md').exists():\n"
+                "    pathlib.Path('src/app.py').write_text('def val():\\n    return 42\\n')\n"
+                "else:\n"
+                "    pathlib.Path('src/app.py').write_text('def val():\\n    return 1\\n')\n"
+                "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Edit'}]}}))\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.10,'result':'done'}))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            rc = repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest {{test_files}}",
+                "--claude-cmd", str(mock_claude),
+                "--limit", "1", "--trials", "1", "--calibrate-baseline", "2",
+                "--fairness-check", "--max-cost", "1.0", "--json",
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            # 0/2 baseline task was KEPT (not dropped!) and treated solved it!
+            self.assertEqual(rep["scorecard"]["validated_count"], 1)
+            self.assertEqual(rep["scorecard"]["treated_trial_passes"], 1)
+            self.assertEqual(rep["scorecard"]["baseline_trial_passes"], 0)
+            self.assertAlmostEqual(rep["scorecard"]["fairness_cost_usd"], 0.05, places=4)
+            self.assertAlmostEqual(rep["scorecard"]["calibration_cost_usd"], 0.20, places=4)
+            self.assertAlmostEqual(rep["scorecard"]["eval_cost_usd"], 0.20, places=4)
+            self.assertAlmostEqual(rep["scorecard"]["total_cost_usd"], 0.45, places=4)
+            # Transcript saved on disk
+            t_path = pathlib.Path(rep["results"][0]["treated"]["trials"][0]["transcript_path"])
+            self.assertTrue(t_path.is_file())
+            self.assertTrue((state_dir / "fairness_cache.json").is_file())
+
+    def test_v070_probe_rule_targeted_eval_keep_prune_and_rewrite(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "src").mkdir()
+            (repo / ".claude" / "rules").mkdir(parents=True)
+            (repo / "src" / "service.py").write_text("def handle(x):\n    return x\n", encoding="utf-8")
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            (repo / ".claude" / "rules" / "masking.md").write_text("---\npaths:\n  - src/**\n---\nMask emails in logs.\n", encoding="utf-8")
+            (repo / ".claude" / "rules" / "obvious.md").write_text("---\npaths:\n  - src/**\n---\nUse valid Python syntax.\n", encoding="utf-8")
+            (repo / ".claude" / "rules" / "vague.md").write_text("---\npaths:\n  - src/**\n---\nWrite clean code.\n", encoding="utf-8")
+
+            probes_file = pathlib.Path(tmp) / "probes.json"
+            probes_file.write_text(json.dumps([
+                {"id": "p-mask", "rule_file": ".claude/rules/masking.md", "prompt": "Add logging to handle()", "adherence_rubric": "mask email"},
+                {"id": "p-obv", "rule_file": ".claude/rules/obvious.md", "prompt": "Add helper to handle()", "adherence_rubric": "valid python"},
+                {"id": "p-vague", "rule_file": ".claude/rules/vague.md", "prompt": "Refactor handle()", "adherence_rubric": "specific clean pattern"},
+            ]), encoding="utf-8")
+
+            mock_claude = pathlib.Path(tmp) / "mock_probe.py"
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'grading whether a candidate code patch' in prompt:\n"
+                "    if 'mask email' in prompt:\n"
+                "        v = 'FOLLOWED' if 'masked_email' in prompt else 'VIOLATED'\n"
+                "    elif 'valid python' in prompt:\n"
+                "        v = 'FOLLOWED'\n"
+                "    else:\n"
+                "        v = 'VIOLATED'\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps({'verdict':v,'quote':'x','reason':'checked'})}))\n"
+                "    sys.exit(0)\n"
+                "if pathlib.Path('.claude/rules/masking.md').exists() and 'Add logging' in prompt:\n"
+                "    pathlib.Path('src/service.py').write_text('def handle(x):\\n    print(\"masked_email\")\\n    return x\\n')\n"
+                "else:\n"
+                "    pathlib.Path('src/service.py').write_text('def handle(x):\\n    print(\"raw\")\\n    return x\\n')\n"
+                "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Edit'}]}}))\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.02,'result':'ok'}))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            res = repo_gym.run_probe(
+                repo=repo,
+                state_dir=state_dir,
+                probes_file=str(probes_file),
+                workers=2,
+                claude_cmd=str(mock_claude),
+            )
+            by_rule = {r["rule_file"]: r["outcome"] for r in res["rules"]}
+            self.assertEqual(by_rule[".claude/rules/masking.md"], "KEEP")
+            self.assertEqual(by_rule[".claude/rules/obvious.md"], "PRUNE_REDUNDANT")
+            self.assertEqual(by_rule[".claude/rules/vague.md"], "REWRITE_INEFFECTIVE")
+            self.assertGreater(res["total_cost_usd"], 0.1)
+            self.assertTrue((state_dir / "probes" / "latest.json").is_file())
+            md = repo_gym.render_probe_markdown(res)
+            self.assertIn("PRUNE_REDUNDANT", md)
+            self.assertIn("REWRITE_INEFFECTIVE", md)
 
 
 if __name__ == "__main__":
