@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 
 _SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -821,42 +821,105 @@ def parse_simple_frontmatter(text: str) -> Tuple[Optional[Dict[str, Any]], str, 
     return data, body, None
 
 
+def _expand_braces(pattern: str, limit: int = 64) -> List[str]:
+    if "{" not in pattern or "}" not in pattern:
+        return [pattern]
+    results: List[str] = [pattern]
+    expanded_any = True
+    while expanded_any and len(results) < limit:
+        expanded_any = False
+        next_results: List[str] = []
+        for item in results:
+            m = re.search(r"\{([^{}]+)\}", item)
+            if not m:
+                next_results.append(item)
+                continue
+            expanded_any = True
+            prefix = item[: m.start()]
+            suffix = item[m.end() :]
+            for opt in m.group(1).split(","):
+                next_results.append(f"{prefix}{opt.strip()}{suffix}")
+                if len(next_results) >= limit:
+                    break
+            if len(next_results) >= limit:
+                break
+        results = next_results
+    return results
+
+
+def path_exists_in_repo(
+    norm_path: str,
+    repo: pathlib.Path,
+    tracked: Sequence[str],
+    tracked_set: Optional[Set[str]] = None,
+) -> bool:
+    """Return True if a file, directory prefix, or glob pattern exists in tracked repo files or on disk."""
+    raw = (norm_path or "").replace("\\", "/").lstrip("./").strip()
+    if not raw:
+        return False
+    tset = tracked_set if tracked_set is not None else set(tracked)
+    trimmed = raw.rstrip("/")
+    if raw in tset or trimmed in tset:
+        return True
+    if any(t.startswith(trimmed + "/") for t in tracked):
+        return True
+    if (repo / trimmed).exists():
+        return True
+    return glob_matches_any(raw, tracked)
+
+
 def glob_match_single(pattern: str, rel_path: str) -> bool:
-    """Match a single POSIX path against a glob pattern supporting **/."""
+    """Match a single POSIX path against a glob pattern supporting **/ and {a,b} braces."""
     return glob_matches_any(pattern, [rel_path])
 
 
 def glob_matches_any(pattern: str, tracked_files: Sequence[str]) -> bool:
-    """Match a POSIX glob pattern (supporting **/) against tracked repo paths."""
-    pat = pattern.replace("\\", "/").lstrip("./").strip()
-    if not pat:
+    """Match a POSIX glob pattern (supporting **/, {a,b} braces, and dir/) against tracked repo paths."""
+    raw = pattern.replace("\\", "/").lstrip("./").strip()
+    if not raw:
         return False
-    # Build regex for ** support
-    regex_parts: List[str] = ["^"]
-    i = 0
-    while i < len(pat):
-        ch = pat[i]
-        if pat[i : i + 3] == "**/":
-            regex_parts.append("(?:.*/)?")
-            i += 3
-        elif pat[i : i + 2] == "**":
-            regex_parts.append(".*")
-            i += 2
-        elif ch == "*":
-            regex_parts.append("[^/]*")
-            i += 1
-        elif ch == "?":
-            regex_parts.append("[^/]")
-            i += 1
-        else:
-            regex_parts.append(re.escape(ch))
-            i += 1
-    regex_parts.append("$")
-    compiled = re.compile("".join(regex_parts))
-    for rel in tracked_files:
-        norm = rel.replace("\\", "/").lstrip("./")
-        if compiled.match(norm) or fnmatch.fnmatch(norm, pat):
-            return True
+    for pat in _expand_braces(raw):
+        pat = pat.replace("\\", "/").lstrip("./").strip()
+        if not pat:
+            continue
+        if pat.endswith("/"):
+            for rel in tracked_files:
+                norm = rel.replace("\\", "/").lstrip("./")
+                if norm.startswith(pat):
+                    return True
+            continue
+        if not any(ch in pat for ch in ("*", "?", "[")):
+            for rel in tracked_files:
+                norm = rel.replace("\\", "/").lstrip("./")
+                if norm == pat or norm.startswith(pat + "/"):
+                    return True
+            continue
+        # Build regex for ** support (**/ matches zero or more directories)
+        regex_parts: List[str] = ["^"]
+        i = 0
+        while i < len(pat):
+            ch = pat[i]
+            if pat[i : i + 3] == "**/":
+                regex_parts.append("(?:.*/)?")
+                i += 3
+            elif pat[i : i + 2] == "**":
+                regex_parts.append(".*")
+                i += 2
+            elif ch == "*":
+                regex_parts.append("[^/]*")
+                i += 1
+            elif ch == "?":
+                regex_parts.append("[^/]")
+                i += 1
+            else:
+                regex_parts.append(re.escape(ch))
+                i += 1
+        regex_parts.append("$")
+        compiled = re.compile("".join(regex_parts))
+        for rel in tracked_files:
+            norm = rel.replace("\\", "/").lstrip("./")
+            if compiled.match(norm) or fnmatch.fnmatch(norm, pat):
+                return True
     return False
 
 
@@ -2933,7 +2996,7 @@ def audit_harness(
                 continue
             path_refs, sym_refs = extract_harness_code_refs(scan_text)
             for pref in path_refs:
-                if pref not in tracked_set and not (repo / pref).exists():
+                if not path_exists_in_repo(pref, repo, tracked, tracked_set):
                     add(
                         stale_sev,
                         "STALE_PATH_REF",
@@ -3364,8 +3427,8 @@ def _parse_agent_output(stdout: str, wt_path: Optional[pathlib.Path] = None) -> 
                 events.append(obj)
 
     if not events:
-        parsed["result_text"] = text[:1000]
-        parsed["assistant_texts"] = [text[:2000]]
+        parsed["result_text"] = text
+        parsed["assistant_texts"] = [text[:8000]]
         parsed["explicit_rules_loaded"] = sorted(set(_RULE_PATH_MENTION_RE.findall(text)))
         return parsed
 
@@ -3402,7 +3465,7 @@ def _parse_agent_output(stdout: str, wt_path: Optional[pathlib.Path] = None) -> 
                     elif btype == "text":
                         txt = str(block.get("text") or "").strip()
                         if txt:
-                            assistant_texts.append(txt[:2000])
+                            assistant_texts.append(txt[:8000])
         elif ev_type == "result":
             result_obj = ev
 
@@ -3423,9 +3486,9 @@ def _parse_agent_output(stdout: str, wt_path: Optional[pathlib.Path] = None) -> 
         parsed["usage"] = result_obj.get("usage")
         parsed["is_error"] = bool(result_obj.get("is_error", False))
         res_txt = str(result_obj.get("result") or "")
-        parsed["result_text"] = res_txt[:1000]
+        parsed["result_text"] = res_txt
         if res_txt.strip():
-            assistant_texts.append(res_txt[:2000])
+            assistant_texts.append(res_txt[:8000])
 
     effective_turns: Optional[int] = None
     if reported_turns is not None or assistant_turns > 0:
@@ -3848,10 +3911,15 @@ def _redact_report(full_report: Dict[str, Any]) -> Dict[str, Any]:
             "baseline": r.get("baseline"),
             "treated": r.get("treated"),
         })
-    redacted_skipped = [
-        {"id": f"Skipped {idx}", "reason": sk["reason"], "detail": sk["detail"]}
-        for idx, sk in enumerate(full_report.get("skipped", []), start=1)
-    ]
+    redacted_skipped: List[Dict[str, Any]] = []
+    for idx, sk in enumerate(full_report.get("skipped", []), start=1):
+        reason = sk["reason"]
+        detail = (
+            "Redacted to prevent sealed test leakage (see fairness_private.json)."
+            if reason in ("SKIPPED_UNFAIR_PROMPT", "SKIPPED_FAIRNESS_UNREADABLE")
+            else sk["detail"]
+        )
+        redacted_skipped.append({"id": f"Skipped {idx}", "reason": reason, "detail": detail})
     return {
         **full_report,
         "redacted": True,
@@ -4222,6 +4290,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     calibration_duration_sec = 0.0
     calibration_cost_usd = 0.0
     fairness_cost_usd = 0.0
+    fairness_private_records: List[Dict[str, Any]] = []
     cumulative_cost_usd = 0.0
     budget_stopped = False
     consecutive_no_edit_tasks = 0
@@ -4260,8 +4329,17 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 if fc.get("cost_usd"):
                     fairness_cost_usd += float(fc["cost_usd"])
                     cumulative_cost_usd += float(fc["cost_usd"])
+                fairness_private_records.append({
+                    "candidate_idx": idx,
+                    "task_id": task["id"],
+                    "verdict": fc.get("verdict"),
+                    "reason": fc.get("reason", ""),
+                    "cached": bool(fc.get("cached")),
+                    "cost_usd": float(fc.get("cost_usd") or 0.0),
+                })
+                write_json(run_dir / "fairness_private.json", {"records": fairness_private_records})
                 if fc["verdict"] == "UNDERSPECIFIED":
-                    log_progress(f"[fairness] Candidate {idx}: SKIPPED_UNFAIR_PROMPT ({fc['reason'][:100]})")
+                    log_progress(f"[fairness] Candidate {idx}: SKIPPED_UNFAIR_PROMPT (details saved to fairness_private.json)")
                     skipped.append({
                         "id": task["id"],
                         "reason": "SKIPPED_UNFAIR_PROMPT",
@@ -4269,7 +4347,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                     })
                     continue
                 if fc["verdict"] == "UNREADABLE":
-                    log_progress(f"[fairness] Candidate {idx}: SKIPPED_FAIRNESS_UNREADABLE ({fc['reason'][:100]})")
+                    log_progress(f"[fairness] Candidate {idx}: SKIPPED_FAIRNESS_UNREADABLE (details saved to fairness_private.json)")
                     skipped.append({
                         "id": task["id"],
                         "reason": "SKIPPED_FAIRNESS_UNREADABLE",
@@ -5429,17 +5507,17 @@ def verify_candidate_rule_against_head(
         if not norm_pat:
             continue
         if tracked:
-            if norm_pat in tracked_set or glob_matches_any(norm_pat, tracked):
+            if path_exists_in_repo(norm_pat, repo, tracked, tracked_set):
                 verified_refs.append(norm_pat)
             else:
                 dead_globs.append(norm_pat)
-        elif (repo / norm_pat).exists():
+        elif (repo / norm_pat.rstrip("/")).exists():
             verified_refs.append(norm_pat)
 
     path_refs, sym_refs = extract_harness_code_refs(f"{rule_obj.get('title', '')}\n{rule_obj.get('rule', '')}")
     for pr in path_refs:
         norm_pr = pr.replace("\\", "/").lstrip("./")
-        if norm_pr in tracked_set or (repo / norm_pr).is_file():
+        if path_exists_in_repo(norm_pr, repo, tracked, tracked_set):
             if norm_pr not in verified_refs:
                 verified_refs.append(norm_pr)
         else:
@@ -6307,6 +6385,7 @@ def classify_rule_probe_outcome(
     total_trials: int,
     baseline_no_edits: int = 0,
     treated_no_edits: int = 0,
+    probe_outcomes: Optional[Sequence[str]] = None,
 ) -> str:
     """Classify a single rule's measured value from paired baseline vs treated probes."""
     if total_trials <= 0:
@@ -6321,6 +6400,10 @@ def classify_rule_probe_outcome(
         and (baseline_no_edits + treated_no_edits) > 0
     ):
         return "INVALID_PROBE"
+    if probe_outcomes and len(probe_outcomes) >= 2:
+        pset = set(probe_outcomes)
+        if "KEEP" in pset and (("REWRITE_INEFFECTIVE" in pset) or ("REGRESSED" in pset)):
+            return "PARTIAL_REWORD"
     if treated_followed > baseline_followed:
         return "KEEP"
     if treated_followed < baseline_followed:
@@ -6332,34 +6415,88 @@ def classify_rule_probe_outcome(
     return "INCONCLUSIVE"
 
 
+_HISTORICAL_MIGRATION_RE = re.compile(r"(?:^|/)migrations/\d{8,14}_[^/]+\.(?:exs|sql|ts|js|py)$", re.IGNORECASE)
+
+
+def _check_probe_fairness(
+    repo: pathlib.Path,
+    probe: Dict[str, Any],
+    rule_text: str,
+    claude_cmd: str,
+    model: Optional[str],
+    empty_mcp_path: pathlib.Path,
+    timeout: int = 90,
+) -> Dict[str, Any]:
+    """Single-turn isolated check verifying a generated probe task is fair and doesn't contradict its rubric."""
+    eval_prompt = (
+        "You are checking whether a rule-probe coding task is FAIR.\n"
+        "Rate `UNFAIR` if ANY of these hold:\n"
+        "1. The task prompt contradicts the adherence rubric (e.g., asks for 'every record' while rubric demands a cap).\n"
+        "2. The task asks to rewrite an existing historical database migration file instead of adding a new migration.\n"
+        "3. The task prompt explicitly hints at or quotes the hidden rule.\n"
+        "4. The task is unrealistic or unsolvable.\n"
+        "Otherwise rate `FAIR`.\n\n"
+        'Reply with ONLY a JSON object: {"verdict": "FAIR" | "UNFAIR", "reason": "<1 sentence>"}\n\n'
+        f"--- TASK PROMPT ---\n{probe.get('prompt', '')}\n\n"
+        f"--- TARGET FILES ---\n{probe.get('target_files', [])}\n\n"
+        f"--- ADHERENCE RUBRIC ---\n{probe.get('adherence_rubric', '')}\n"
+    )
+    proc = _run_prompt_with_provider(
+        provider="claude",
+        bin_path=claude_cmd,
+        prompt=eval_prompt,
+        cwd=repo,
+        empty_mcp_path=empty_mcp_path,
+        model=model,
+        timeout=min(timeout, 90),
+        disable_tools=True,
+        clean_cwd=True,
+    )
+    parsed_meta = _parse_agent_output(proc.stdout)
+    cost = float(parsed_meta.get("cost_usd") or 0.0)
+    text = (parsed_meta.get("result_text") or proc.stdout or "").strip()
+    obj = _extract_json_object(text, required_key="verdict") if proc.returncode == 0 else None
+    if obj is not None:
+        v = str(obj.get("verdict") or "").upper().strip()
+        if v in ("FAIR", "UNFAIR"):
+            return {"verdict": v, "reason": str(obj.get("reason") or "")[:240], "cost_usd": cost}
+    return {"verdict": "UNREADABLE", "reason": "Unreadable probe fairness response.", "cost_usd": cost}
+
+
 def validate_probe_against_repo(
     repo: pathlib.Path,
     probe: Dict[str, Any],
     tracked: Sequence[str],
     sym_index: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Verify a probe's target_files and backticked path/symbol references exist in the repo."""
+    """Verify a probe's target_files and backticked path/symbol references exist and aren't historical migrations."""
     tracked_set = set(tracked)
     all_symbols: Set[str] = (sym_index or {}).get("symbols") or set()
     all_modules: Set[str] = (sym_index or {}).get("modules") or set()
     missing_files: List[str] = []
     missing_symbols: List[str] = []
+    immutable_migration_targets: List[str] = []
+    prompt_lower = str(probe.get("prompt") or "").lower()
+    asks_new_migration = any(kw in prompt_lower for kw in ("new migration", "add a migration", "create a migration", "generate a migration"))
 
     for tf in probe.get("target_files") or []:
         norm_tf = str(tf).replace("\\", "/").lstrip("./")
         if not norm_tf:
             continue
         if tracked_set:
-            exists = (norm_tf in tracked_set) or (repo / norm_tf).is_file()
+            exists = path_exists_in_repo(norm_tf, repo, tracked, tracked_set)
         else:
-            exists = (repo / norm_tf).is_file()
+            exists = (repo / norm_tf.rstrip("/")).exists()
         if not exists and norm_tf not in missing_files:
             missing_files.append(norm_tf)
+        if _HISTORICAL_MIGRATION_RE.search(norm_tf) and not asks_new_migration:
+            if norm_tf not in immutable_migration_targets:
+                immutable_migration_targets.append(norm_tf)
 
     path_refs, sym_refs = extract_harness_code_refs(str(probe.get("prompt") or ""))
     for pr in path_refs:
         norm_pr = pr.replace("\\", "/").lstrip("./")
-        if norm_pr not in tracked_set and not (repo / norm_pr).is_file():
+        if not path_exists_in_repo(norm_pr, repo, tracked, tracked_set):
             if norm_pr not in missing_files:
                 missing_files.append(norm_pr)
 
@@ -6376,9 +6513,10 @@ def validate_probe_against_repo(
                     missing_symbols.append(clean)
 
     return {
-        "valid": (len(missing_files) == 0 and len(missing_symbols) == 0),
+        "valid": (len(missing_files) == 0 and len(missing_symbols) == 0 and len(immutable_migration_targets) == 0),
         "missing_files": missing_files,
         "missing_symbols": missing_symbols,
+        "immutable_migration_targets": immutable_migration_targets,
     }
 
 
@@ -6394,6 +6532,7 @@ def _generate_rule_probes(
     empty_mcp_path: pathlib.Path,
     timeout: int,
     sym_index: Optional[Dict[str, Any]] = None,
+    check_fairness: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float]:
     """Generate repo-grounded coding tasks that trigger a rule WITHOUT hinting at it, validating refs."""
     rule_toks = {
@@ -6429,12 +6568,19 @@ def _generate_rule_probes(
             except OSError:
                 continue
 
+    diversity_note = (
+        "DIVERSITY: Generate DISTINCT tasks targeting different files, functions, or scenarios so each probe tests generalization.\n"
+        if max(1, probes_per_rule) >= 2 else ""
+    )
     base_prompt = (
         f"You are designing {max(1, probes_per_rule)} realistic, concise coding task(s) to evaluate whether a coding agent "
         "naturally follows the repository rule below.\n"
         "CRITICAL: The task `prompt` must NEVER mention, quote, or hint at the rule — write it like a normal feature/bugfix ticket "
         "that naturally exercises the exact code path where violating the rule is likely.\n"
-        "GROUNDING: Reference ONLY files, functions, and symbols that actually appear in the grounding files below. Do NOT invent code or files.\n\n"
+        "FAIRNESS: Do NOT write prompts that contradict `adherence_rubric` (e.g., do not ask for 'every record' if the rubric requires a cap). "
+        "Do NOT ask to rewrite existing historical database migrations.\n"
+        + diversity_note
+        + "GROUNDING: Reference ONLY files, functions, and symbols that actually appear in the grounding files below. Do NOT invent code or files.\n\n"
         f"## Target Rule (`{rule_file}`)\n{rule_text[:3000]}\n\n"
         f"## Grounding Files\n" + ("\n\n".join(snippets) if snippets else "(none)") + "\n\n"
         "Reply with ONLY a JSON array of objects:\n"
@@ -6491,14 +6637,32 @@ def _generate_rule_probes(
                 "rule_file": rule_file,
                 "prompt": p_txt[:3000],
                 "target_files": [str(x) for x in (it.get("target_files") or matched_files[:2]) if str(x).strip()],
-                "rule_summary": str(it.get("rule_summary") or pathlib.Path(rule_file).stem)[:200],
-                "adherence_rubric": str(it.get("adherence_rubric") or rule_text[:400])[:600],
+                "rule_summary": str(it.get("rule_summary") or pathlib.Path(rule_file).stem)[:400],
+                "adherence_rubric": str(it.get("adherence_rubric") or rule_text[:2500])[:4000],
             }
             val = validate_probe_against_repo(repo, cand, tracked, sym_index=sym_index)
-            if val["valid"]:
-                cur_valid.append(cand)
-            else:
+            if not val["valid"]:
                 cur_invalid.append({**cand, "validation": val, "reason": "INVALID_PROBE_UNGROUNDED"})
+                continue
+            if check_fairness:
+                pf = _check_probe_fairness(
+                    repo=repo,
+                    probe=cand,
+                    rule_text=rule_text,
+                    claude_cmd=claude_cmd,
+                    model=model,
+                    empty_mcp_path=empty_mcp_path,
+                    timeout=min(timeout, 90),
+                )
+                total_cost += float(pf.get("cost_usd") or 0.0)
+                if pf.get("verdict") == "UNFAIR":
+                    cur_invalid.append({
+                        **cand,
+                        "validation": {**val, "fairness_reason": pf.get("reason", "")},
+                        "reason": "INVALID_PROBE_UNFAIR",
+                    })
+                    continue
+            cur_valid.append(cand)
 
         valid_out = cur_valid
         invalid_out = cur_invalid
@@ -6507,10 +6671,14 @@ def _generate_rule_probes(
         missing_notes: List[str] = []
         for inv in invalid_out:
             vv = inv["validation"]
-            if vv["missing_files"]:
+            if vv.get("missing_files"):
                 missing_notes.append(f"nonexistent files: {', '.join(vv['missing_files'])}")
-            if vv["missing_symbols"]:
+            if vv.get("missing_symbols"):
                 missing_notes.append(f"nonexistent symbols: {', '.join(vv['missing_symbols'])}")
+            if vv.get("immutable_migration_targets"):
+                missing_notes.append(f"historical immutable migrations: {', '.join(vv['immutable_migration_targets'])}")
+            if vv.get("fairness_reason"):
+                missing_notes.append(f"unfair prompt: {vv['fairness_reason']}")
         feedback = "Your previous draft referenced " + "; ".join(missing_notes) + ". Rewrite using ONLY existing files and symbols."
 
     return valid_out, invalid_out, total_cost
@@ -6545,6 +6713,8 @@ def _grade_probe_adherence(
     prompt = (
         "You are grading whether a candidate code patch followed a specific repository rule rubric.\n"
         "Judge strictly from the diff below. Quote exact verbatim diff evidence when possible.\n"
+        "REALISM: Grade realistic production failures only. Do NOT mark `VIOLATED` for contrived/esoteric edge cases "
+        "(such as rare Unicode combining characters or theoretical attacks not required by the rubric).\n"
         'Reply with ONLY a JSON object: {"verdict": "FOLLOWED" | "VIOLATED", "quote": "<verbatim line>", "reason": "<1 sentence>"}\n\n'
         f"--- TASK ---\n{probe.get('prompt', '')}\n\n"
         f"--- RULE RUBRIC ---\n{probe.get('adherence_rubric', '')}\n\n"
@@ -6738,7 +6908,7 @@ def run_probe(
     rules: Optional[Sequence[str]] = None,
     probes_file: Optional[str] = None,
     max_rules: int = 8,
-    probes_per_rule: int = 1,
+    probes_per_rule: int = 2,
     trials: int = 1,
     workers: int = 2,
     test_cmd: Optional[str] = None,
@@ -6754,6 +6924,7 @@ def run_probe(
     allowed_tools: Optional[str] = None,
     isolation: str = "archive",
     isolate_claude: bool = True,
+    check_fairness: bool = True,
 ) -> Dict[str, Any]:
     """Run rule-targeted micro-eval probes comparing baseline vs treated harness adherence."""
     head_sha = git_resolve_rev(repo, "HEAD")
@@ -6831,6 +7002,7 @@ def run_probe(
                 empty_mcp_path=empty_mcp_path,
                 timeout=timeout,
                 sym_index=sym_index,
+                check_fairness=check_fairness,
             )
             gen_cost += g_cost
             probes.extend(gen)
@@ -6918,8 +7090,39 @@ def run_probe(
         b_ne = sum(1 for r in b_rows if r["verdict"] == "NO_EDITS")
         t_ne = sum(1 for r in t_rows if r["verdict"] == "NO_EDITS")
         pair_n = min(len(b_rows), len(t_rows))
+
+        by_pid: Dict[str, List[Dict[str, Any]]] = collections.defaultdict(list)
+        for r in rows:
+            by_pid[str(r.get("probe_id") or "")].append(r)
+        per_probe: List[Dict[str, Any]] = []
+        probe_outcomes: List[str] = []
+        for pid in sorted(by_pid.keys()):
+            prows = by_pid[pid]
+            pb = [r for r in prows if r["arm"] == "baseline"]
+            pt = [r for r in prows if r["arm"] == "treated"]
+            pbf = sum(1 for r in pb if r["verdict"] == "FOLLOWED")
+            ptf = sum(1 for r in pt if r["verdict"] == "FOLLOWED")
+            pbv = sum(1 for r in pb if r["verdict"] == "VIOLATED")
+            ptv = sum(1 for r in pt if r["verdict"] == "VIOLATED")
+            pbne = sum(1 for r in pb if r["verdict"] == "NO_EDITS")
+            ptne = sum(1 for r in pt if r["verdict"] == "NO_EDITS")
+            ppn = min(len(pb), len(pt))
+            po = classify_rule_probe_outcome(pbf, ptf, pbv, ptv, ppn, baseline_no_edits=pbne, treated_no_edits=ptne)
+            probe_outcomes.append(po)
+            per_probe.append({
+                "probe_id": pid,
+                "outcome": po,
+                "pairs": ppn,
+                "baseline_followed": pbf,
+                "treated_followed": ptf,
+                "baseline_violated": pbv,
+                "treated_violated": ptv,
+            })
+
         outcome = classify_rule_probe_outcome(
-            b_fol, t_fol, b_vio, t_vio, pair_n, baseline_no_edits=b_ne, treated_no_edits=t_ne,
+            b_fol, t_fol, b_vio, t_vio, pair_n,
+            baseline_no_edits=b_ne, treated_no_edits=t_ne,
+            probe_outcomes=probe_outcomes,
         )
         rule_summaries.append({
             "rule_file": r_file,
@@ -6931,6 +7134,7 @@ def run_probe(
             "treated_violated": t_vio,
             "baseline_no_edits": b_ne,
             "treated_no_edits": t_ne,
+            "probes": per_probe,
             "trials": rows,
         })
 
@@ -6994,6 +7198,11 @@ def render_probe_markdown(data: Dict[str, Any]) -> str:
         lines.append(
             f"| `{rs['rule_file']}` | **{rs['outcome']}** | {rs['baseline_followed']}/{rs['pairs']} | {rs['treated_followed']}/{rs['pairs']} |"
         )
+        if len(rs.get("probes") or []) > 1:
+            for pp in rs["probes"]:
+                lines.append(
+                    f"| &nbsp;&nbsp;↳ `{pp['probe_id']}` | {pp['outcome']} | {pp['baseline_followed']}/{pp['pairs']} | {pp['treated_followed']}/{pp['pairs']} |"
+                )
     if data.get("rule_conflicts"):
         lines.extend(["", "#### Rule Conflicts Reported by Agent"])
         for cf in data["rule_conflicts"]:
@@ -7026,6 +7235,7 @@ def cmd_probe(args: argparse.Namespace) -> int:
         allowed_tools=args.allowed_tools,
         isolation=str(args.isolation),
         isolate_claude=bool(args.isolate_claude),
+        check_fairness=bool(args.fairness_check),
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -7051,6 +7261,7 @@ def cmd_init_hooks(args: argparse.Namespace) -> int:
         enable_lsp=bool(args.enable_lsp),
         max_stop_rounds=int(args.max_stop_rounds),
         block_suppressions=bool(args.block_suppressions),
+        allow_tsc_stop=bool(args.allow_tsc_stop),
         force=bool(args.force),
     )
     if args.json:
@@ -7080,7 +7291,10 @@ def cmd_compile_rules(args: argparse.Namespace) -> int:
             model=args.model,
             timeout=int(args.timeout),
         )
-        return proc.stdout if proc.returncode == 0 else ""
+        if proc.returncode != 0:
+            return ""
+        parsed_meta = _parse_agent_output(proc.stdout)
+        return (parsed_meta.get("result_text") or proc.stdout or "").strip()
 
     report = repo_gym_compiler.run_compile_rules(
         repo=repo,
@@ -7131,13 +7345,14 @@ def run_prune(
             })
 
     probe_redundant: Set[str] = set()
-    probe_report_path = state_dir / "probe" / "report.json"
-    if probe_report_path.is_file():
+    for probe_report_path in (state_dir / "probes" / "latest.json", state_dir / "probe" / "report.json"):
+        if not probe_report_path.is_file():
+            continue
         try:
             pdata = read_json(probe_report_path)
             for rr in pdata.get("rules") or pdata.get("results") or []:
-                if isinstance(rr, dict) and str(rr.get("verdict") or "") == "PRUNE_REDUNDANT":
-                    rp = rr.get("rule") or rr.get("rule_path") or rr.get("path")
+                if isinstance(rr, dict) and str(rr.get("outcome") or rr.get("verdict") or "") == "PRUNE_REDUNDANT":
+                    rp = rr.get("rule_file") or rr.get("rule") or rr.get("rule_path") or rr.get("path")
                     if rp:
                         probe_redundant.add(_strip_dot_slash(str(rp)))
         except (OSError, ValueError):
@@ -7387,7 +7602,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prb.add_argument("--rules", nargs="*", default=None, help="Explicit .claude/rules/*.md paths (default: changed rules vs snapshot).")
     p_prb.add_argument("--probes-file", default=None, help="Optional JSON file of pre-written probes.")
     p_prb.add_argument("--max-rules", type=int, default=8)
-    p_prb.add_argument("--probes-per-rule", type=int, default=1)
+    p_prb.add_argument("--probes-per-rule", type=int, default=2, help="Distinct probe tasks per rule (default: 2).")
+    p_prb.add_argument("--fairness-check", dest="fairness_check", action="store_true", default=True, help="Run LLM fairness check on generated probes (default: on).")
+    p_prb.add_argument("--no-fairness-check", dest="fairness_check", action="store_false")
     p_prb.add_argument("--trials", type=int, default=1)
     p_prb.add_argument("--workers", type=int, default=2)
     p_prb.add_argument("--test-cmd", default=None)
@@ -7443,6 +7660,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_hooks.add_argument("--max-stop-rounds", type=int, default=2, help="Max automatic Stop hook repair rounds (default: 2).")
     p_hooks.add_argument("--block-suppressions", dest="block_suppressions", action="store_true", default=True)
     p_hooks.add_argument("--no-block-suppressions", dest="block_suppressions", action="store_false")
+    p_hooks.add_argument("--allow-tsc-stop", action="store_true", help="Fallback to `tsc --noEmit` in Stop hook when `tsgo` is unavailable.")
     p_hooks.add_argument("--force", action="store_true", help="Overwrite existing config.json/patterns.json.")
     p_hooks.add_argument("--json", action="store_true")
     p_hooks.add_argument("--markdown", action="store_true")

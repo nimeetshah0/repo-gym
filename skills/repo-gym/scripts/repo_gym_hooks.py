@@ -72,6 +72,7 @@ Subcommands:
 
 from __future__ import annotations
 
+import difflib
 import fnmatch
 import hashlib
 import json
@@ -83,7 +84,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 POST_EDIT_BUDGET_SEC = 1.8
 DEFAULT_MAX_STOP_ROUNDS = 2
@@ -158,8 +159,19 @@ def _read_stdin_json() -> Dict[str, Any]:
 
 
 def _resolve_repo_root(payload: Dict[str, Any]) -> pathlib.Path:
-    cand = payload.get("cwd") or os.environ.get("CLAUDE_PROJECT_DIR") or os.getcwd()
-    return pathlib.Path(str(cand)).resolve()
+    env_dir = os.environ.get("CLAUDE_PROJECT_DIR")
+    if env_dir:
+        ep = pathlib.Path(env_dir)
+        if ep.exists():
+            return ep.resolve()
+    script_p = pathlib.Path(__file__).resolve()
+    if script_p.parent.name == "hooks" and script_p.parent.parent.name == ".claude":
+        return script_p.parent.parent.parent
+    start = pathlib.Path(str(payload.get("cwd") or os.getcwd())).resolve()
+    for cand in (start, *start.parents):
+        if (cand / ".claude" / "checks").is_dir() or (cand / ".git").exists():
+            return cand
+    return start
 
 
 def _checks_dir(repo_root: pathlib.Path) -> pathlib.Path:
@@ -228,7 +240,7 @@ def _save_state(repo_root: pathlib.Path, session_id: str, state: Dict[str, Any])
         pass
 
 
-def _normalize_rel(raw_path: str, repo_root: pathlib.Path) -> str:
+def _normalize_rel(raw_path: str, repo_root: pathlib.Path, cwd: Optional[str] = None) -> str:
     if not raw_path:
         return ""
     p = pathlib.Path(raw_path)
@@ -238,33 +250,75 @@ def _normalize_rel(raw_path: str, repo_root: pathlib.Path) -> str:
         except ValueError:
             return raw_path.replace("\\", "/")
     else:
+        if cwd:
+            try:
+                base_cwd = pathlib.Path(cwd).resolve()
+                cand = (base_cwd / p).resolve()
+                if cand.exists() or base_cwd != repo_root.resolve():
+                    rel = cand.relative_to(repo_root.resolve()).as_posix()
+                    while rel.startswith("./"):
+                        rel = rel[2:]
+                    return rel
+            except ValueError:
+                pass
         rel = raw_path.replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]
     return rel
 
 
-def _glob_match(pattern: str, rel_path: str) -> bool:
+def _expand_braces(pattern: str, limit: int = 64) -> List[str]:
+    if "{" not in pattern or "}" not in pattern:
+        return [pattern]
+    results: List[str] = [pattern]
+    expanded_any = True
+    while expanded_any and len(results) < limit:
+        expanded_any = False
+        next_results: List[str] = []
+        for item in results:
+            m = re.search(r"\{([^{}]+)\}", item)
+            if not m:
+                next_results.append(item)
+                continue
+            expanded_any = True
+            prefix = item[: m.start()]
+            suffix = item[m.end() :]
+            for opt in m.group(1).split(","):
+                next_results.append(f"{prefix}{opt.strip()}{suffix}")
+                if len(next_results) >= limit:
+                    break
+            if len(next_results) >= limit:
+                break
+        results = next_results
+    return results
+
+
+def _glob_match_one(pattern: str, rel_path: str) -> bool:
     norm = pattern.replace("\\", "/")
     while norm.startswith("./"):
         norm = norm[2:]
+    if not norm:
+        return False
+    if norm.endswith("/"):
+        return rel_path.startswith(norm)
     if norm.endswith("/**"):
         prefix = norm[:-3]
         return rel_path == prefix or rel_path.startswith(prefix + "/")
-    if "**/" in norm:
+    if "**" in norm:
         regex = re.escape(norm)
         regex = regex.replace(r"\*\*/", r"(?:.*/)?")
         regex = regex.replace(r"\*\*", r".*")
         regex = regex.replace(r"\*", r"[^/]*")
         regex = regex.replace(r"\?", r".")
         return re.fullmatch(regex, rel_path) is not None
-    if "**" in norm:
-        regex = re.escape(norm)
-        regex = regex.replace(r"\*\*", r".*")
-        regex = regex.replace(r"\*", r"[^/]*")
-        regex = regex.replace(r"\?", r".")
-        return re.fullmatch(regex, rel_path) is not None
     return fnmatch.fnmatch(rel_path, norm)
+
+
+def _glob_match(pattern: str, rel_path: str) -> bool:
+    for exp in _expand_braces(pattern):
+        if _glob_match_one(exp, rel_path):
+            return True
+    return False
 
 
 def _matches_any_glob(patterns: Sequence[str], rel_path: str) -> bool:
@@ -361,7 +415,111 @@ def _emit_block(reason: str) -> None:
     print(json.dumps({"decision": "block", "reason": reason}))
 
 
-def _evaluate_pattern_rule_text(rule: Dict[str, Any], text: str) -> List[Dict[str, Any]]:
+def _prev_write_snapshot_path(repo_root: pathlib.Path, session_id: str, rel_path: str) -> pathlib.Path:
+    rh = hashlib.sha256(str(repo_root).encode("utf-8")).hexdigest()[:10]
+    sh = hashlib.sha256((session_id or "default").encode("utf-8")).hexdigest()[:10]
+    fh = hashlib.sha256(rel_path.encode("utf-8")).hexdigest()[:12]
+    return pathlib.Path(tempfile.gettempdir()) / f"repo-gym-hook-prev-{rh}-{sh}-{fh}.txt"
+
+
+def _added_line_numbers_between(old_text: str, new_text: str, start_line: int = 1) -> Set[int]:
+    old_lines = (old_text or "").splitlines()
+    new_lines = (new_text or "").splitlines()
+    matcher = difflib.SequenceMatcher(None, old_lines, new_lines)
+    added: Set[int] = set()
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag in ("insert", "replace"):
+            for idx in range(j1, j2):
+                added.add(start_line + idx)
+    return added
+
+
+def _compute_added_line_numbers(
+    repo_root: pathlib.Path,
+    rel_path: str,
+    tool_name: str,
+    tool_input: Dict[str, Any],
+    current_text: str,
+    session_id: str,
+) -> Optional[Set[int]]:
+    if tool_name == "Edit" and ("old_string" in tool_input or "new_string" in tool_input):
+        old_s = str(tool_input.get("old_string") or "")
+        new_s = str(tool_input.get("new_string") or "")
+        if not new_s:
+            return set()
+        pos = current_text.find(new_s)
+        if pos >= 0:
+            start_line = current_text.count("\n", 0, pos) + 1
+            return _added_line_numbers_between(old_s, new_s, start_line=start_line)
+        return _added_line_numbers_between(old_s, new_s, start_line=1)
+
+    if tool_name == "MultiEdit" and isinstance(tool_input.get("edits"), list):
+        union: Set[int] = set()
+        for ed in tool_input["edits"]:
+            if not isinstance(ed, dict):
+                continue
+            old_s = str(ed.get("old_string") or "")
+            new_s = str(ed.get("new_string") or "")
+            if not new_s:
+                continue
+            pos = current_text.find(new_s)
+            start_line = current_text.count("\n", 0, pos) + 1 if pos >= 0 else 1
+            union.update(_added_line_numbers_between(old_s, new_s, start_line=start_line))
+        return union
+
+    if tool_name == "Write":
+        snap = _prev_write_snapshot_path(repo_root, session_id, rel_path)
+        if snap.is_file():
+            try:
+                old_text = snap.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                old_text = ""
+            try:
+                snap.unlink()
+            except OSError:
+                pass
+            if old_text == "__REPO_GYM_NEW_FILE__":
+                return None
+            return _added_line_numbers_between(old_text, current_text, start_line=1)
+        try:
+            proc = subprocess.run(
+                ["git", "show", f"HEAD:{rel_path}"],
+                cwd=str(repo_root),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if proc.returncode == 0:
+                return _added_line_numbers_between(proc.stdout, current_text, start_line=1)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return None
+
+    # Standalone invocation fallback: inspect git diff -U0 HEAD -- <rel_path>
+    try:
+        diff_p = subprocess.run(
+            ["git", "diff", "-U0", "HEAD", "--", rel_path],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if diff_p.returncode == 0 and diff_p.stdout.strip():
+            hunk_lines: Set[int] = set()
+            for ln in diff_p.stdout.splitlines():
+                m = re.match(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", ln)
+                if m:
+                    st = int(m.group(1))
+                    cnt = int(m.group(2)) if m.group(2) is not None else 1
+                    for k in range(cnt):
+                        hunk_lines.add(st + k)
+            return hunk_lines
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    return None
+
+
+def _evaluate_pattern_rule_text(rule: Dict[str, Any], text: str, max_hits: int = 50) -> List[Dict[str, Any]]:
     pat_str = str(rule.get("pattern") or "")
     if not pat_str:
         return []
@@ -381,7 +539,7 @@ def _evaluate_pattern_rule_text(rule: Dict[str, Any], text: str) -> List[Dict[st
                 continue
             line_no = text.count("\n", 0, m.start()) + 1
             hits.append({"line": line_no, "snippet": snippet})
-            if len(hits) >= 5:
+            if len(hits) >= max_hits:
                 break
         return hits
 
@@ -390,7 +548,7 @@ def _evaluate_pattern_rule_text(rule: Dict[str, Any], text: str) -> List[Dict[st
             if exc and exc.search(line):
                 continue
             hits.append({"line": idx, "snippet": line.strip()[:140]})
-            if len(hits) >= 5:
+            if len(hits) >= max_hits:
                 break
     return hits
 
@@ -443,9 +601,10 @@ def cmd_pre_tool(payload: Dict[str, Any]) -> int:
         return 0
 
     raw_path = str(tool_input.get("file_path") or tool_input.get("path") or "")
-    rel = _normalize_rel(raw_path, repo_root)
+    rel = _normalize_rel(raw_path, repo_root, cwd=payload.get("cwd"))
     if not rel:
         return 0
+    session_id = str(payload.get("session_id") or "default")
 
     # Protected paths check
     for pp in cfg.get("protected_paths") or []:
@@ -461,12 +620,33 @@ def cmd_pre_tool(payload: Dict[str, Any]) -> int:
             _emit_pre_deny(reason)
             return 0
 
-    # Suppression bypass guard (newly introduced lines only)
+    # Save pre-Write snapshot so post-edit only flags newly introduced lines
+    old_disk_text: Optional[str] = None
+    if tool_name == "Write":
+        target_abs = repo_root / rel
+        snap = _prev_write_snapshot_path(repo_root, session_id, rel)
+        try:
+            if target_abs.is_file():
+                old_disk_text = target_abs.read_text(encoding="utf-8", errors="replace")
+                snap.write_text(old_disk_text, encoding="utf-8")
+            else:
+                snap.write_text("__REPO_GYM_NEW_FILE__", encoding="utf-8")
+        except OSError:
+            pass
+
+    # Suppression bypass guard (newly introduced lines only; supports approved exceptions)
     block_suppressions = bool(cfg.get("block_suppressions", True))
+    allowed_ids = {str(x) for x in (cfg.get("allowed_suppression_ids") or [])}
+    exc_marker = str(cfg.get("allow_exception_marker") if "allow_exception_marker" in cfg else "repo-gym-allow:")
+    approved_pats = [str(p) for p in (cfg.get("approved_suppression_patterns") or []) if p]
     if block_suppressions and not rel.startswith(".claude/") and not _is_test_path(rel):
         added: List[str] = []
         if tool_name == "Write":
-            added = str(tool_input.get("content") or "").splitlines()
+            new_content = str(tool_input.get("content") or "")
+            if old_disk_text is not None:
+                added = _added_lines(old_disk_text, new_content)
+            else:
+                added = new_content.splitlines()
         elif tool_name == "Edit":
             added = _added_lines(str(tool_input.get("old_string") or ""), str(tool_input.get("new_string") or ""))
         elif tool_name == "MultiEdit":
@@ -481,6 +661,9 @@ def cmd_pre_tool(payload: Dict[str, Any]) -> int:
             for sp in sup_patterns:
                 if not isinstance(sp, dict):
                     continue
+                rid = str(sp.get("id") or "suppression-bypass")
+                if rid in allowed_ids:
+                    continue
                 pat_s = str(sp.get("pattern") or "")
                 if not pat_s:
                     continue
@@ -489,14 +672,18 @@ def cmd_pre_tool(payload: Dict[str, Any]) -> int:
                 except re.error:
                     continue
                 for line in added:
-                    if cre.search(line):
-                        rid = str(sp.get("id") or "suppression-bypass")
-                        msg = str(sp.get("message") or f"Added suppression matching `{pat_s}`.")
-                        fix = str(sp.get("fix") or "Fix the underlying issue instead of suppressing the check.")
-                        reason = _format_remediation(rid, rel, 1, msg, fix)
-                        _log_telemetry("PreToolUse", tool_name, rel, True, [rid], (time.monotonic() - t0) * 1000.0)
-                        _emit_pre_deny(reason)
-                        return 0
+                    if not cre.search(line):
+                        continue
+                    if exc_marker and exc_marker in line:
+                        continue
+                    if any(re.search(ap, line) for ap in approved_pats):
+                        continue
+                    msg = str(sp.get("message") or f"Added suppression matching `{pat_s}`.")
+                    fix = str(sp.get("fix") or "Fix the underlying issue instead of suppressing the check.")
+                    reason = _format_remediation(rid, rel, 1, msg, fix)
+                    _log_telemetry("PreToolUse", tool_name, rel, True, [rid], (time.monotonic() - t0) * 1000.0)
+                    _emit_pre_deny(reason)
+                    return 0
 
     _log_telemetry("PreToolUse", tool_name, rel, False, [], (time.monotonic() - t0) * 1000.0)
     return 0
@@ -506,6 +693,7 @@ def _run_post_edit_checks(
     repo_root: pathlib.Path,
     rel_path: str,
     budget_sec: float = POST_EDIT_BUDGET_SEC,
+    added_lines: Optional[Set[int]] = None,
 ) -> Tuple[List[Dict[str, Any]], float]:
     t0 = time.monotonic()
     deadline = t0 + budget_sec
@@ -527,6 +715,9 @@ def _run_post_edit_checks(
         cfg = {}
     findings: List[Dict[str, Any]] = []
 
+    def _keep_line(line_no: int) -> bool:
+        return added_lines is None or line_no in added_lines
+
     # 1. Built-in regex/pattern rules (<50ms)
     patterns_doc = _load_json_file(checks_dir / "patterns.json", {})
     rules = patterns_doc.get("rules") if isinstance(patterns_doc, dict) else []
@@ -539,7 +730,7 @@ def _run_post_edit_checks(
             paths = rule.get("paths") or []
             if not _matches_any_glob(paths, rel_path):
                 continue
-            hits = _evaluate_pattern_rule_text(rule, text)
+            hits = [h for h in _evaluate_pattern_rule_text(rule, text, max_hits=500) if _keep_line(int(h["line"]))]
             for h in hits[:3]:
                 findings.append({
                     "rule_id": str(rule.get("id") or "custom-rule"),
@@ -569,15 +760,22 @@ def _run_post_edit_checks(
                 if proc.stdout.strip():
                     matches = json.loads(proc.stdout)
                     if isinstance(matches, list):
-                        for m in matches[:3]:
+                        kept = 0
+                        for m in matches:
                             rng = m.get("range") or {}
                             start = rng.get("start") or {}
+                            line_no = int(start.get("line", 0)) + 1
+                            if not _keep_line(line_no):
+                                continue
                             findings.append({
                                 "rule_id": str(m.get("ruleId") or yml.stem),
-                                "line": int(start.get("line", 0)) + 1,
+                                "line": line_no,
                                 "message": str(m.get("message") or f"Matched ast-grep rule `{yml.stem}`."),
                                 "fix": str(m.get("note") or "Refactor to satisfy the ast-grep rule."),
                             })
+                            kept += 1
+                            if kept >= 3:
+                                break
             except (subprocess.TimeoutExpired, OSError, ValueError):
                 break
 
@@ -598,15 +796,22 @@ def _run_post_edit_checks(
                 )
                 if proc.stdout.strip():
                     data = json.loads(proc.stdout)
-                    for r in (data.get("results") or [])[:3]:
+                    kept = 0
+                    for r in (data.get("results") or []):
                         extra = r.get("extra") or {}
                         start = r.get("start") or {}
+                        line_no = int(start.get("line", 1))
+                        if not _keep_line(line_no):
+                            continue
                         findings.append({
                             "rule_id": str(r.get("check_id") or "opengrep"),
-                            "line": int(start.get("line", 1)),
+                            "line": line_no,
                             "message": str(extra.get("message") or "Matched opengrep rule."),
                             "fix": str((extra.get("metadata") or {}).get("fix") or "Fix the reported taint/pattern violation."),
                         })
+                        kept += 1
+                        if kept >= 3:
+                            break
             except (subprocess.TimeoutExpired, OSError, ValueError):
                 pass
 
@@ -625,13 +830,21 @@ def _run_post_edit_checks(
                     timeout=min(0.8, rem),
                 )
                 if proc.returncode != 0 and proc.stdout.strip():
-                    for ln in proc.stdout.strip().splitlines()[:3]:
+                    kept = 0
+                    for ln in proc.stdout.strip().splitlines():
+                        lm = re.search(r":(\d+):\d+\s*:", ln)
+                        line_no = int(lm.group(1)) if lm else 1
+                        if not _keep_line(line_no):
+                            continue
                         findings.append({
                             "rule_id": "oxlint",
-                            "line": 1,
+                            "line": line_no,
                             "message": ln[:220],
                             "fix": "Fix the oxlint error on the edited file.",
                         })
+                        kept += 1
+                        if kept >= 3:
+                            break
             except (subprocess.TimeoutExpired, OSError):
                 pass
 
@@ -644,12 +857,29 @@ def cmd_post_edit(payload: Dict[str, Any]) -> int:
     tool_name = str(payload.get("tool_name") or "Edit")
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     raw_path = str(tool_input.get("file_path") or tool_input.get("path") or "")
-    rel = _normalize_rel(raw_path, repo_root)
+    rel = _normalize_rel(raw_path, repo_root, cwd=payload.get("cwd"))
     if not rel or rel.startswith(".claude/"):
         return 0
 
     session_id = str(payload.get("session_id") or "default")
-    findings, duration_ms = _run_post_edit_checks(repo_root, rel, budget_sec=POST_EDIT_BUDGET_SEC)
+    abs_path = repo_root / rel
+    current_text = ""
+    if abs_path.is_file():
+        try:
+            current_text = abs_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            current_text = ""
+    added_lines = _compute_added_line_numbers(
+        repo_root=repo_root,
+        rel_path=rel,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        current_text=current_text,
+        session_id=session_id,
+    )
+    findings, duration_ms = _run_post_edit_checks(
+        repo_root, rel, budget_sec=POST_EDIT_BUDGET_SEC, added_lines=added_lines,
+    )
 
     state = _load_state(repo_root, session_id)
     strikes_map = state.setdefault("strikes", {})
@@ -739,10 +969,18 @@ def cmd_stop(payload: Dict[str, Any]) -> int:
 
     state = _load_state(repo_root, session_id)
     rounds = int(state.get("stop_rounds", 0))
-    if stop_hook_active and rounds == 0:
+    if not stop_hook_active and rounds > 0:
+        # New user turn started — give a fresh retry budget
+        rounds = 0
+        state["stop_rounds"] = 0
+        _save_state(repo_root, session_id, state)
+    elif stop_hook_active and rounds == 0:
         rounds = 1
 
     if rounds >= max_rounds:
+        # Reset counter after stopping this turn so the next turn starts fresh
+        state["stop_rounds"] = 0
+        _save_state(repo_root, session_id, state)
         _log_telemetry("Stop", "Stop", "", False, ["stop-cap-reached"], (time.monotonic() - t0) * 1000.0)
         return 0
 
@@ -932,6 +1170,7 @@ def detect_fast_tooling(repo: pathlib.Path) -> Dict[str, Any]:
     ast_grep_bin = shutil.which("ast-grep") or shutil.which("sg")
     opengrep_bin = shutil.which("opengrep")
     tsgo_bin = _which_local_or_path(repo, "tsgo")
+    tsc_bin = _which_local_or_path(repo, "tsc")
     oxlint_bin = _which_local_or_path(repo, "oxlint")
     biome_bin = _which_local_or_path(repo, "biome")
     vtsls_bin = _which_local_or_path(repo, "vtsls")
@@ -995,6 +1234,7 @@ def detect_fast_tooling(repo: pathlib.Path) -> Dict[str, Any]:
         "typescript": {
             "has_tsconfig": has_tsconfig,
             "tsgo": tsgo_bin,
+            "tsc": tsc_bin,
             "oxlint": oxlint_bin,
             "biome": biome_bin,
             "vtsls": vtsls_bin,
@@ -1063,9 +1303,9 @@ def merge_claude_settings(
             hooks_map = {}
 
         specs = [
-            ("PreToolUse", "Edit|Write|MultiEdit|Bash", f"python3 {HOOK_SCRIPT_REL} pre-tool"),
-            ("PostToolUse", "Edit|Write|MultiEdit", f"python3 {HOOK_SCRIPT_REL} post-edit"),
-            ("Stop", None, f"python3 {HOOK_SCRIPT_REL} stop"),
+            ("PreToolUse", "Edit|Write|MultiEdit|Bash", f'python3 "${{CLAUDE_PROJECT_DIR:-.}}/{HOOK_SCRIPT_REL}" pre-tool'),
+            ("PostToolUse", "Edit|Write|MultiEdit", f'python3 "${{CLAUDE_PROJECT_DIR:-.}}/{HOOK_SCRIPT_REL}" post-edit'),
+            ("Stop", None, f'python3 "${{CLAUDE_PROJECT_DIR:-.}}/{HOOK_SCRIPT_REL}" stop'),
         ]
         for event_name, matcher, cmd in specs:
             cur = hooks_map.get(event_name)
@@ -1088,8 +1328,10 @@ def _build_default_stop_checks(
     tooling: Dict[str, Any],
     with_stop_tests: bool = False,
     stop_test_cmd: Optional[str] = None,
-) -> List[Dict[str, Any]]:
+    allow_tsc_stop: bool = False,
+) -> Tuple[List[Dict[str, Any]], List[str]]:
     checks: List[Dict[str, Any]] = []
+    warnings: List[str] = []
     ts_info = tooling.get("typescript") or {}
     ex_info = tooling.get("elixir") or {}
 
@@ -1100,6 +1342,20 @@ def _build_default_stop_checks(
             "timeout_sec": 20,
             "extensions": [".ts", ".tsx", ".mts", ".cts"],
         })
+    elif ts_info.get("has_tsconfig") and not ts_info.get("tsgo"):
+        if allow_tsc_stop and ts_info.get("tsc"):
+            tsc_cmd = "./node_modules/.bin/tsc --noEmit --pretty false" if (repo / "node_modules" / ".bin" / "tsc").is_file() else "tsc --noEmit --pretty false"
+            checks.append({
+                "name": "tsc-typecheck",
+                "cmd": tsc_cmd,
+                "timeout_sec": 60,
+                "extensions": [".ts", ".tsx", ".mts", ".cts"],
+            })
+        else:
+            warnings.append(
+                "TypeScript type checking is NOT enabled in the Stop hook because `tsgo` is not installed. "
+                "Install `@typescript/native-preview` (fast ~1-3s) or re-run `repo-gym init-hooks --allow-tsc-stop` to use `tsc --noEmit`."
+            )
     if ex_info.get("has_mix"):
         checks.append({
             "name": "mix-compile",
@@ -1130,7 +1386,7 @@ def _build_default_stop_checks(
                 "timeout_sec": 60,
                 "extensions": [".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"],
             })
-    return checks
+    return checks, warnings
 
 
 def init_hooks(
@@ -1140,6 +1396,7 @@ def init_hooks(
     enable_lsp: bool = True,
     max_stop_rounds: int = 2,
     block_suppressions: bool = True,
+    allow_tsc_stop: bool = False,
     force: bool = False,
 ) -> Dict[str, Any]:
     """Install standalone hook runner, default checks config, empty patterns file, and merge settings.json."""
@@ -1166,21 +1423,25 @@ def init_hooks(
         except (OSError, ValueError):
             existing_cfg = {}
 
-    stop_checks = _build_default_stop_checks(
+    stop_checks, stop_warnings = _build_default_stop_checks(
         repo,
         tooling,
         with_stop_tests=with_stop_tests,
         stop_test_cmd=stop_test_cmd,
+        allow_tsc_stop=allow_tsc_stop,
     )
     cfg_out: Dict[str, Any] = {
         "version": "1",
         "block_suppressions": bool(block_suppressions),
+        "allowed_suppression_ids": existing_cfg.get("allowed_suppression_ids") or [],
+        "allow_exception_marker": existing_cfg.get("allow_exception_marker", "repo-gym-allow:"),
+        "approved_suppression_patterns": existing_cfg.get("approved_suppression_patterns") or [],
         "protected_paths": existing_cfg.get("protected_paths") or [],
         "blocked_bash_patterns": existing_cfg.get("blocked_bash_patterns") or [],
         "suppression_patterns": existing_cfg.get("suppression_patterns") or DEFAULT_SUPPRESSION_PATTERNS,
         "run_oxlint": bool(existing_cfg.get("run_oxlint", True)),
         "max_stop_rounds": max(1, int(max_stop_rounds)),
-        "stop_checks": stop_checks if (force or not existing_cfg.get("stop_checks") or with_stop_tests or stop_test_cmd) else existing_cfg["stop_checks"],
+        "stop_checks": stop_checks if (force or not existing_cfg.get("stop_checks") or with_stop_tests or stop_test_cmd or allow_tsc_stop) else existing_cfg["stop_checks"],
     }
     cfg_path.write_text(json.dumps(cfg_out, indent=2) + "\n", encoding="utf-8")
     files_written.append(CHECKS_CONFIG_REL)
@@ -1213,6 +1474,7 @@ def init_hooks(
         "max_stop_rounds": cfg_out["max_stop_rounds"],
         "block_suppressions": cfg_out["block_suppressions"],
         "stop_checks": cfg_out["stop_checks"],
+        "warnings": stop_warnings,
         "recommendations": tooling["recommendations"],
     }
 
@@ -1229,7 +1491,9 @@ def render_init_hooks_markdown(res: Dict[str, Any]) -> str:
         formatted_sc = ", ".join(f"`{c['name']}` (`{c['cmd']}`)" for c in sc)
         lines.append(f"- **Stop checks:** {formatted_sc}")
     else:
-        lines.append("- **Stop checks:** none auto-configured (pass `--with-stop-tests` or `--stop-test-cmd` to add tests)")
+        lines.append("- **Stop checks:** none auto-configured (pass `--with-stop-tests`, `--stop-test-cmd`, or `--allow-tsc-stop`)")
+    for w_msg in res.get("warnings") or []:
+        lines.append(f"- **Warning:** {w_msg}")
     recs = res.get("recommendations") or []
     if recs:
         lines.extend(["", "#### Recommended Optional Tooling"])

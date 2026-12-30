@@ -16,6 +16,7 @@ CHECKS_PATTERNS_REL = ".claude/checks/patterns.json"
 CHECKS_AST_GREP_REL = ".claude/checks/ast-grep"
 CHECKS_OPENGREP_REL = ".claude/checks/opengrep"
 FALLBACK_TRAPS_RULE_REL = ".claude/rules/repo-gym-traps.md"
+SYNTH_KEEP_RECOMMENDATIONS = ("CORE_ADD", "KEEP_RARE_CRITICAL", "ADD", "ADD_RARE_CRITICAL")
 
 
 def evaluate_pattern_rule_text(rule: Dict[str, Any], text: str) -> List[Dict[str, Any]]:
@@ -172,15 +173,21 @@ def verify_compiled_rule(
             "sample_hits": [],
         }
 
-    if tracked_files and not any(glob_match_fn(str(p), tracked_files) for p in paths):
-        return {
-            "id": rid,
-            "status": "SELF_TEST_FAILED",
-            "errors": [f"No tracked files match paths: {paths}"],
-            "scanned_files": 0,
-            "existing_file_hits": 0,
-            "sample_hits": [],
-        }
+    if tracked_files:
+        norm_paths = [str(p).replace("\\", "/").lstrip("./") for p in paths]
+        def _pat_matches(np: str) -> bool:
+            if np.endswith("/"):
+                return glob_match_fn(np + "**", tracked_files) or any(t.startswith(np) for t in tracked_files)
+            return glob_match_fn(np, tracked_files)
+        if not any(_pat_matches(np) for np in norm_paths):
+            return {
+                "id": rid,
+                "status": "SELF_TEST_FAILED",
+                "errors": [f"No tracked files match paths: {paths}"],
+                "scanned_files": 0,
+                "existing_file_hits": 0,
+                "sample_hits": [],
+            }
 
     if engine == "pattern":
         pat_str = str(rule.get("pattern") or "")
@@ -464,7 +471,7 @@ def run_compile_rules(
         if synth_report.is_file():
             sdata = json.loads(synth_report.read_text(encoding="utf-8", errors="replace"))
             for c in sdata.get("clusters") or []:
-                if isinstance(c, dict) and str(c.get("recommendation") or "") in ("ADD", "ADD_RARE_CRITICAL"):
+                if isinstance(c, dict) and str(c.get("recommendation") or "") in SYNTH_KEEP_RECOMMENDATIONS:
                     clusters_for_llm.append(c)
 
     def _compile_cluster_via_llm(cluster: Dict[str, Any], feedback: Optional[str] = None) -> Optional[Dict[str, Any]]:

@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.8.0", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.8.1", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -2431,6 +2431,457 @@ class TestV080HooksAndCompiler(unittest.TestCase):
                 self.assertNotIn(".claude/settings.json", dtxt)
                 self.assertNotIn(".claude/hooks/", dtxt)
                 self.assertNotIn(".claude/checks/", dtxt)
+
+
+class TestV081BugFixes(unittest.TestCase):
+    def _run_hook_from(
+        self,
+        repo: pathlib.Path,
+        cwd: pathlib.Path,
+        subcmd: str,
+        payload: dict,
+        env: dict | None = None,
+        with_project_dir: bool = True,
+    ) -> subprocess.CompletedProcess:
+        hook_cmd = (
+            f'python3 "${{CLAUDE_PROJECT_DIR:-.}}/.claude/hooks/repo_gym_hook.py" {subcmd}'
+            if with_project_dir
+            else f'python3 "{repo / ".claude" / "hooks" / "repo_gym_hook.py"}" {subcmd}'
+        )
+        full_env = dict(os.environ)
+        if with_project_dir:
+            full_env["CLAUDE_PROJECT_DIR"] = str(repo)
+        else:
+            full_env.pop("CLAUDE_PROJECT_DIR", None)
+        if env:
+            full_env.update(env)
+        return subprocess.run(
+            ["/bin/sh", "-c", hook_cmd],
+            cwd=str(cwd),
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=full_env,
+            timeout=10,
+        )
+
+    def test_synthesize_to_compile_rules_end_to_end(self) -> None:
+        """Bug #1 + Bug #8: synthesize (>1000 char reply, CORE_ADD & KEEP_RARE_CRITICAL) feeds compile-rules."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "lib").mkdir(parents=True)
+            (repo / "lib" / "billing.ex").write_text("defmodule App.Billing do\n  def charge, do: :ok\nend\n", encoding="utf-8")
+            (repo / "lib" / "orders.ex").write_text("defmodule App.Orders do\n  def create, do: :ok\nend\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "train_digest.md").write_text("# Digest\nAvoid IO.inspect in lib/.\n", encoding="utf-8")
+
+            # Emit a >2500-char reply so Bug #8 (1000-char truncation) would have destroyed it
+            padding = "Detailed review context explaining why production logs must avoid leaking structs. " * 25
+            synth_arr = [
+                {
+                    "title": "Avoid IO.inspect in lib",
+                    "rule": f"Never call IO.inspect in lib/. {padding[:1200]}",
+                    "paths": ["lib/"],
+                    "symbols": [],
+                    "severity": "critical",
+                    "evidence": "Repeated in PR reviews",
+                }
+            ]
+            mock_cli = pathlib.Path(tmp) / "mock_synth_compile.py"
+            mock_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'Classify this repository review lesson' in prompt:\n"
+                "    obj = {\n"
+                "        'kind': 'compile', 'id': 'no-io-inspect', 'engine': 'pattern',\n"
+                "        'paths': ['lib/**'], 'pattern': 'IO\\\\.inspect\\\\(',\n"
+                "        'message': 'Avoid IO.inspect in lib/', 'fix': 'Use Logger.debug/1.',\n"
+                "        'tests': {'must_match': ['IO.inspect(x)'], 'must_not_match': ['Logger.debug(x)']}\n"
+                "    }\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps(obj)}))\n"
+                "else:\n"
+                f"    arr = {json.dumps(synth_arr)}\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps(arr)}))\n",
+                encoding="utf-8",
+            )
+            mock_cli.chmod(0o755)
+
+            repo_gym.main([
+                "synthesize", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--trees", "2", "--workers", "1", "--mode", "from-scratch",
+                "--no-check-rare", "--claude-cmd", str(mock_cli), "--json",
+            ])
+            srep = json.loads((state_dir / "synthesis" / "report.json").read_text(encoding="utf-8"))
+            self.assertTrue(any(c["recommendation"] == "CORE_ADD" for c in srep["clusters"]))
+
+            repo_gym.main([
+                "compile-rules", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--claude-cmd", str(mock_cli), "--no-verigate-apply", "--json",
+            ])
+            crep = json.loads((state_dir / "compile_rules_report.json").read_text(encoding="utf-8"))
+            self.assertIn("no-io-inspect", crep["compiled_rules"])
+            self.assertTrue((repo / ".claude" / "checks" / "patterns.json").is_file())
+
+    def test_all_hooks_run_from_subfolder(self) -> None:
+        """Bug #2: pre-tool, post-edit, and stop all work cleanly from a nested subfolder."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            sub = repo / "apps" / "web"
+            sub.mkdir(parents=True)
+            f_ts = sub / "index.ts"
+            f_ts.write_text("export const a = 1;\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            repo_gym.main(["init-hooks", "--repo", str(repo)])
+            settings = json.loads((repo / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertIn("CLAUDE_PROJECT_DIR", settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+
+            patterns = {
+                "version": "1",
+                "rules": [{
+                    "id": "no-console-log",
+                    "engine": "pattern",
+                    "paths": ["**/*.{ts,tsx}"],
+                    "pattern": r"console\.log\(",
+                    "message": "No console.log.",
+                    "fix": "Use logger.info().",
+                    "tests": {"must_match": ["console.log(1)"], "must_not_match": ["logger.info(1)"]},
+                }],
+            }
+            (repo / ".claude" / "checks" / "patterns.json").write_text(json.dumps(patterns), encoding="utf-8")
+
+            # pre-tool from subfolder
+            p_pre = self._run_hook_from(repo, sub, "pre-tool", {
+                "cwd": str(sub),
+                "tool_name": "Edit",
+                "tool_input": {"file_path": "index.ts", "old_string": "a = 1;", "new_string": "// eslint-disable\na = 1;"},
+            })
+            self.assertEqual(p_pre.returncode, 0)
+            self.assertEqual(json.loads(p_pre.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+            # post-edit from subfolder (both with and without CLAUDE_PROJECT_DIR)
+            f_ts.write_text("export const a = 1;\nconsole.log(a);\n", encoding="utf-8")
+            for with_pd in (True, False):
+                p_post = self._run_hook_from(repo, sub, "post-edit", {
+                    "cwd": str(sub),
+                    "session_id": f"sub-{with_pd}",
+                    "tool_name": "Edit",
+                    "tool_input": {
+                        "file_path": "index.ts",
+                        "old_string": "export const a = 1;",
+                        "new_string": "export const a = 1;\nconsole.log(a);",
+                    },
+                }, with_project_dir=with_pd)
+                self.assertEqual(p_post.returncode, 0)
+                self.assertEqual(json.loads(p_post.stdout)["decision"], "block")
+
+            # stop from subfolder
+            p_stop = self._run_hook_from(repo, sub, "stop", {"cwd": str(sub), "session_id": "sub-stop"})
+            self.assertEqual(p_stop.returncode, 0)
+
+    def test_post_edit_ignores_old_violations_blocks_new_only(self) -> None:
+        """Bug #3: editing a clean line in a file with an old violation must NOT block."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            (repo / "src").mkdir(parents=True)
+            f_ts = repo / "src" / "legacy.ts"
+            f_ts.write_text("console.log('old');\nexport const clean = 1;\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            repo_gym.main(["init-hooks", "--repo", str(repo)])
+            patterns = {
+                "version": "1",
+                "rules": [{
+                    "id": "no-console-log",
+                    "engine": "pattern",
+                    "paths": ["src/**/*.{ts,tsx}"],
+                    "pattern": r"console\.log\(",
+                    "message": "No console.log.",
+                    "fix": "Use logger.info().",
+                    "tests": {"must_match": ["console.log(1)"], "must_not_match": ["logger.info(1)"]},
+                }],
+            }
+            (repo / ".claude" / "checks" / "patterns.json").write_text(json.dumps(patterns), encoding="utf-8")
+
+            # Edit only line 2 (clean) — old line 1 violation must be ignored
+            f_ts.write_text("console.log('old');\nexport const clean = 2;\n", encoding="utf-8")
+            p_ok = self._run_hook_from(repo, repo, "post-edit", {
+                "cwd": str(repo),
+                "session_id": "diff-1",
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": str(f_ts),
+                    "old_string": "export const clean = 1;",
+                    "new_string": "export const clean = 2;",
+                },
+            })
+            self.assertEqual(p_ok.returncode, 0)
+            self.assertEqual(p_ok.stdout.strip(), "")
+
+            # Now introduce a new violation on line 3 — must block line 3 only
+            f_ts.write_text("console.log('old');\nexport const clean = 2;\nconsole.log('new');\n", encoding="utf-8")
+            p_blk = self._run_hook_from(repo, repo, "post-edit", {
+                "cwd": str(repo),
+                "session_id": "diff-1",
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": str(f_ts),
+                    "old_string": "export const clean = 2;",
+                    "new_string": "export const clean = 2;\nconsole.log('new');",
+                },
+            })
+            self.assertEqual(p_blk.returncode, 0)
+            out = json.loads(p_blk.stdout)
+            self.assertEqual(out["decision"], "block")
+            self.assertIn("legacy.ts:3", out["reason"])
+
+    def test_write_allows_existing_eslint_disable_and_exceptions(self) -> None:
+        """Bug #4: Write compares against on-disk file and honors approved exceptions."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            (repo / "src").mkdir(parents=True)
+            f_ts = repo / "src" / "a.ts"
+            f_ts.write_text("// eslint-disable-next-line no-any\nexport const x = 1;\n", encoding="utf-8")
+            _git(repo, "init")
+            repo_gym.main(["init-hooks", "--repo", str(repo)])
+
+            # Rewrite preserving existing eslint-disable -> ALLOWED
+            p_ok = self._run_hook_from(repo, repo, "pre-tool", {
+                "cwd": str(repo),
+                "session_id": "w1",
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": str(f_ts),
+                    "content": "// eslint-disable-next-line no-any\nexport const x = 2;\n",
+                },
+            })
+            self.assertEqual(p_ok.stdout.strip(), "")
+
+            # Rewrite adding a brand-new eslint-disable -> DENIED
+            p_deny = self._run_hook_from(repo, repo, "pre-tool", {
+                "cwd": str(repo),
+                "session_id": "w1",
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": str(f_ts),
+                    "content": "// eslint-disable-next-line no-any\n// eslint-disable-next-line no-console\nexport const x = 2;\n",
+                },
+            })
+            self.assertEqual(json.loads(p_deny.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+            # Approved exception marker -> ALLOWED
+            p_exc = self._run_hook_from(repo, repo, "pre-tool", {
+                "cwd": str(repo),
+                "session_id": "w1",
+                "tool_name": "Write",
+                "tool_input": {
+                    "file_path": str(f_ts),
+                    "content": "// eslint-disable-next-line no-any\n// eslint-disable-next-line no-console // repo-gym-allow: legacy migration\nexport const x = 2;\n",
+                },
+            })
+            self.assertEqual(p_exc.stdout.strip(), "")
+
+    def test_brace_globs_and_directory_paths(self) -> None:
+        """Bug #5 + Bug #9: *.{ts,tsx} globs and directory paths like priv/repo/migrations/ match cleanly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            (repo / "priv" / "repo" / "migrations").mkdir(parents=True)
+            (repo / "priv" / "repo" / "migrations" / "20260101_init.exs").write_text("defmodule M do\nend\n", encoding="utf-8")
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "comp.tsx").write_text("export const C = () => null;\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+
+            tracked = repo_gym.git_tracked_files(repo)
+            self.assertTrue(repo_gym.glob_matches_any("*.{ts,tsx}", ["comp.tsx"]))
+            self.assertTrue(repo_gym.glob_matches_any("src/**/*.{ts,tsx}", tracked))
+            self.assertTrue(repo_gym.glob_matches_any("priv/repo/migrations/", tracked))
+            self.assertTrue(repo_gym.path_exists_in_repo("priv/repo/migrations/", repo, tracked))
+
+            sym_idx = repo_gym.build_head_symbol_index(repo, tracked)
+            g = repo_gym.verify_candidate_rule_against_head(
+                repo,
+                {"title": "Migrations rule", "rule": "Check `priv/repo/migrations/`.", "paths": ["priv/repo/migrations/"]},
+                tracked,
+                sym_idx,
+            )
+            self.assertTrue(g["grounded_ok"], f"Unexpected dead_globs/stale_refs: {g}")
+
+    def test_stop_hook_resets_after_two_round_cap_and_ts_warning(self) -> None:
+        """Bug #6 + Bug #7: Stop counter resets after cap; TS repo without tsgo warns clearly."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            (repo / "src").mkdir(parents=True)
+            app = repo / "src" / "app.ts"
+            app.write_text("export const x = 1;\n", encoding="utf-8")
+            (repo / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+
+            res_init = repo_gym.repo_gym_hooks.init_hooks(repo, allow_tsc_stop=False)
+            if not repo_gym.repo_gym_hooks.detect_fast_tooling(repo)["typescript"]["tsgo"]:
+                self.assertTrue(any("tsgo" in w for w in res_init["warnings"]))
+                self.assertIn("Warning:", repo_gym.repo_gym_hooks.render_init_hooks_markdown(res_init))
+
+            fail_script = pathlib.Path(tmp) / "fail.py"
+            fail_script.write_text("import sys; print('error TS1234: boom'); sys.exit(1)\n", encoding="utf-8")
+            cfg = json.loads((repo / ".claude" / "checks" / "config.json").read_text(encoding="utf-8"))
+            cfg["max_stop_rounds"] = 2
+            cfg["stop_checks"] = [{"name": "tc", "cmd": f"{sys.executable} {fail_script}", "timeout_sec": 10, "extensions": [".ts"]}]
+            (repo / ".claude" / "checks" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            app.write_text("export const x = 2;\n", encoding="utf-8")
+
+            # Turn 1: round 1/2 -> block, round 2/2 -> block, round 3 -> cap allows stop & resets
+            self.assertIn("round 1/2", json.loads(self._run_hook_from(repo, repo, "stop", {"cwd": str(repo), "session_id": "s-cap"}).stdout)["reason"])
+            self.assertIn("round 2/2", json.loads(self._run_hook_from(repo, repo, "stop", {"cwd": str(repo), "session_id": "s-cap", "stop_hook_active": True}).stdout)["reason"])
+            self.assertEqual(self._run_hook_from(repo, repo, "stop", {"cwd": str(repo), "session_id": "s-cap", "stop_hook_active": True}).stdout.strip(), "")
+
+            # Turn 2 (new user turn, stop_hook_active=False): stop check MUST be active again
+            t2 = json.loads(self._run_hook_from(repo, repo, "stop", {"cwd": str(repo), "session_id": "s-cap", "stop_hook_active": False}).stdout)
+            self.assertEqual(t2["decision"], "block")
+            self.assertIn("round 1/2", t2["reason"])
+
+    def test_probe_rubric_length_multi_probe_migration_and_realism(self) -> None:
+        """Bugs #10, #11, #12, #13 + #15: full rubric, 2-probe PARTIAL_REWORD, immutable migration block, prune latest.json."""
+        # Bug #11 classification
+        self.assertEqual(
+            repo_gym.classify_rule_probe_outcome(0, 1, 1, 0, 2, probe_outcomes=["KEEP", "REWRITE_INEFFECTIVE"]),
+            "PARTIAL_REWORD",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "priv" / "repo" / "migrations").mkdir(parents=True)
+            mig = "priv/repo/migrations/20210501120000_create_users.exs"
+            (repo / mig).write_text("defmodule M do\nend\n", encoding="utf-8")
+            (repo / "lib").mkdir(parents=True)
+            (repo / "lib" / "users.ex").write_text("defmodule Users do\n  def list, do: []\nend\n", encoding="utf-8")
+            (repo / ".claude" / "rules").mkdir(parents=True)
+            (repo / ".claude" / "rules" / "u.md").write_text("---\npaths:\n  - \"lib/**\"\n---\nUse limit\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            tracked = repo_gym.git_tracked_files(repo)
+
+            # Bug #12: rewriting historical migration is flagged invalid
+            val_mig = repo_gym.validate_probe_against_repo(
+                repo,
+                {"prompt": "Rewrite the users migration to add a column", "target_files": [mig]},
+                tracked,
+            )
+            self.assertFalse(val_mig["valid"])
+            self.assertIn(mig, val_mig["immutable_migration_targets"])
+
+            # Bug #10: rubric > 600 chars preserved
+            long_rubric = "Check tenant scoping and pagination cap carefully. " * 25
+            mock_probe = pathlib.Path(tmp) / "mock_probe.py"
+            mock_probe.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'You are checking whether a rule-probe coding task is FAIR.' in prompt:\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps({'verdict':'FAIR','reason':'ok'})}))\n"
+                "else:\n"
+                f"    arr = [{{'prompt':'Update Users.list in lib/users.ex','target_files':['lib/users.ex'],'rule_summary':'s','adherence_rubric':{json.dumps(long_rubric)}}}]\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps(arr)}))\n",
+                encoding="utf-8",
+            )
+            mock_probe.chmod(0o755)
+            empty_mcp = pathlib.Path(tmp) / "empty_mcp.json"
+            empty_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
+            valid_p, _inv_p, _c = repo_gym._generate_rule_probes(
+                repo=repo, rule_file=".claude/rules/u.md", rule_text="Use limit",
+                globs=["lib/**"], tracked=tracked, probes_per_rule=1,
+                claude_cmd=str(mock_probe), model=None, empty_mcp_path=empty_mcp, timeout=30,
+            )
+            self.assertEqual(len(valid_p), 1)
+            self.assertGreater(len(valid_p[0]["adherence_rubric"]), 1000)
+
+            # Bug #13: grading prompt enforces realistic failures
+            captured_prompt = pathlib.Path(tmp) / "grade_prompt.txt"
+            mock_grade = pathlib.Path(tmp) / "mock_grade.py"
+            mock_grade.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                f"pathlib.Path({json.dumps(str(captured_prompt))}).write_text(sys.stdin.read(), encoding='utf-8')\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps({'verdict':'FOLLOWED','quote':'ok','reason':'ok'})}))\n",
+                encoding="utf-8",
+            )
+            mock_grade.chmod(0o755)
+            repo_gym._grade_probe_adherence(
+                repo=repo, probe=valid_p[0], diff_text="+ def list, do: []\n",
+                files_edited=["lib/users.ex"], claude_cmd=str(mock_grade),
+                model=None, empty_mcp_path=empty_mcp, timeout=30,
+            )
+            self.assertIn("REALISM:", captured_prompt.read_text(encoding="utf-8"))
+
+            # Bonus #15: prune reads probes/latest.json
+            (state_dir / "probes").mkdir(parents=True, exist_ok=True)
+            (state_dir / "probes" / "latest.json").write_text(json.dumps({
+                "rules": [{"rule_file": ".claude/rules/u.md", "outcome": "PRUNE_REDUNDANT"}]
+            }), encoding="utf-8")
+            pr = repo_gym.run_prune(repo, state_dir, apply_changes=False)
+            self.assertEqual(len(pr["rule_candidates"]), 1)
+            self.assertTrue(pr["rule_candidates"][0]["removable"])
+
+    def test_fairness_reasons_do_not_leak_in_logs_or_redacted_report(self) -> None:
+        """Bug #14: sealed SQL/test details in fairness reasons stay in fairness_private.json only."""
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "src").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            (repo / "src" / "app.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\n"
+                "class T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(val(), 1)\n",
+                encoding="utf-8",
+            )
+            _git(repo, "init")
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+            (repo / "src" / "app.py").write_text("def val():\n    return 7\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\n"
+                "class T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(val(), 7)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "fix val to 7", "2026-01-05T10:00:00Z")
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            repo_gym.main(["mine", "--repo", str(repo), "--state-dir", str(state_dir), "--source", "git", "--holdout-count", "1"])
+
+            secret_sql = "SELECT secret_col FROM private_tbl WHERE flag = 1"
+            mock_fair = pathlib.Path(tmp) / "mock_fair.py"
+            mock_fair.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                f"res = {{'verdict': 'UNDERSPECIFIED', 'reason': 'Test checks {secret_sql}'}}\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps(res)}))\n",
+                encoding="utf-8",
+            )
+            mock_fair.chmod(0o755)
+
+            import io
+            from contextlib import redirect_stderr, redirect_stdout
+            err_buf = io.StringIO()
+            out_buf = io.StringIO()
+            with redirect_stderr(err_buf), redirect_stdout(out_buf):
+                repo_gym.main([
+                    "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                    "--test-cmd", f"{sys.executable} -m unittest {{test_files}}",
+                    "--claude-cmd", str(mock_fair),
+                    "--fairness-check", "--limit", "1", "--trials", "1", "--json",
+                ])
+            self.assertNotIn(secret_sql, err_buf.getvalue())
+            self.assertNotIn(secret_sql, out_buf.getvalue())
+            rep_red = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            self.assertNotIn(secret_sql, json.dumps(rep_red))
+            priv_files = list((state_dir / "runs").glob("*/fairness_private.json"))
+            self.assertTrue(priv_files)
+            self.assertIn(secret_sql, priv_files[0].read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
