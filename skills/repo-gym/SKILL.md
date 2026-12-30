@@ -24,7 +24,11 @@ The user only needs to type `/repo-gym` (or `/repo-gym /path/to/learnings`) — 
 
 1. Run `doctor` + `snapshot`, discover and verify the fastest single-file test command (plus `--setup-cmd` / `--teardown-cmd` if deps or test DBs need setup/cleanup).
 2. Auto-size `mine`: use `--days 180 --limit 1500 --holdout-count 20` on large active repos (GraphQL pagination avoids Search's 1,000-PR cap), or `--limit 80 --holdout-count 10` on smaller repos; pass `--learnings-dir` if the user supplied a folder path.
-3. Run `repo-gym synthesize --repo . --trees 6 --workers 3 --markdown` (dual `from-scratch` vs `review` forest over `train_digest.md` with Agreement × Severity ranking, nudge-bloat drop, and live `HEAD` verification of rare+critical traps), author concise `CLAUDE.md` / `.claude/rules/*.md` from the shortlist, and pass `audit-harness --strict --strict-symbols`. Then run `repo-gym probe --repo . --markdown` to measure each new rule directly (`KEEP` vs `PRUNE_REDUNDANT` vs `REWRITE_INEFFECTIVE`) and prune redundant rules before spending money on PR replay.
+3. Run `repo-gym synthesize --repo . --trees 6 --workers 3 --markdown` (dual `from-scratch` vs `review` forest over `train_digest.md` with Agreement × Severity ranking, nudge-bloat drop, and live `HEAD` verification of rare+critical traps). Then prefer **executable checks & hooks over Markdown prose**:
+   - Run `repo-gym compile-rules --repo . --markdown` to compile enforceable lessons into self-tested `.claude/checks/` rules (verified by positive/negative fixtures and historical precision scan) and route non-lintable architectural traps to `verigate trap` (or terse `.claude/rules/` notes with `--fallback-rules`).
+   - Run `repo-gym init-hooks --repo . --markdown` to install standalone `<2s` Claude Code hooks (`PreToolUse`, `PostToolUse`, `Stop` with 2-round doom-loop cap & output compression) and `ENABLE_LSP_TOOL=1` into `.claude/settings.json`.
+   - Keep root `CLAUDE.md` ≤ 100 lines, run `repo-gym prune --repo . --markdown` to flag bloated/redundant rules, and pass `audit-harness --strict --strict-symbols` (which also executes `.claude/checks/` self-tests and verifies `<2s` hook latency).
+   - For any remaining `.claude/rules/*.md` prose, run `repo-gym probe --repo . --markdown` (`KEEP` vs `PRUNE_REDUNDANT` vs `REWRITE_INEFFECTIVE`) and prune redundant rules before spending money on PR replay.
 4. Run a lean non-regression `eval` with `--no-harm --prompt-style ticket --fairness-check --prefer-rule-covered --calibrate-baseline 2 --workers 2` (keeps both `K/K` and `0/K` baseline tasks to catch regressions and new wins; records actual loaded rules and agent-reported rule conflicts; pass `--max-cost <usd>` to cap spend; saves transcripts and diffs for every run; resumes with `--resume latest`). Run `repo-gym review --votes 3` for isolated position-swapped blind A/B judging (`--tools ""`, empty temp cwd, task context included, `UNREADABLE` reported separately).
 5. Act on the verdict automatically (keep `IMPROVED`, report `NO_DETECTABLE_DIFFERENCE` honestly, at most 1 pruning retry on `REGRESSED`/`NO_DETECTABLE_DIFFERENCE`, auto-rollback if still `REGRESSED`) and present the concise scorecard + rule coverage report.
 
@@ -54,29 +58,34 @@ Read `<state_dir>/train_digest.md` (and inspect referenced files in the live rep
 
 ---
 
-## Phase 2: Author the 3-Layer Harness & Audit
+## Phase 2: Compile Checks, Install Hooks & Audit
 
-Follow [harness-guidelines.md](references/harness-guidelines.md) strictly—bloat *hurts* coding agents:
+Follow [harness-guidelines.md](references/harness-guidelines.md) strictly—prose bloat *hurts* coding agents; prefer fast deterministic hooks and checks:
 
-1. **`CLAUDE.md` / `AGENTS.md`** (always loaded — target ≤ 120 lines, hard cap 150):
+1. **`.claude/checks/` + `.claude/hooks/` + `.claude/settings.json`** (zero prompt token tax — runs only on edit/violation):
+   ```bash
+   repo-gym compile-rules --repo . --markdown
+   repo-gym init-hooks --repo . --markdown
+   # Opt-in targeted tests on Stop: repo-gym init-hooks --repo . --with-stop-tests
+   ```
+   - `compile-rules` converts enforceable review findings into self-tested `.claude/checks/patterns.json` (and optional `ast-grep` / `opengrep` YAML), rejects noisy rules that fire widely on clean code, and routes non-lintable traps to `verigate trap` (`.verigate/traps.md`).
+   - `init-hooks` installs the standalone `.claude/hooks/repo_gym_hook.py` runner (`PreToolUse` suppression/protected-path guard, `PostToolUse` `<2s` file-scoped checks with 3-strike thrash guard, `Stop` fast compile/typecheck with 2-round doom-loop cap & compressed logs) and sets `ENABLE_LSP_TOOL=1`.
+2. **`CLAUDE.md` / `AGENTS.md`** (always loaded — target ≤ 100 lines, hard cap 150):
    - Verified build, test (single-file & full), lint, and typecheck commands.
-   - Brief architecture map (key directories & data flow — **no** giant directory trees).
-   - Repo-wide invariants & recurring non-obvious traps from PR reviews/reverts.
-2. **`.claude/rules/*.md`** (loaded only on matching paths via `paths:` frontmatter):
-   - Subsystem-specific gotchas, review feedback, and cross-file co-change invariants.
-   - When `--learnings-dir` was provided, compress recurring bug clusters and `[cross-repo]` contracts from Section 5 of `train_digest.md` into crisp, actionable rules scoped using their extracted `paths:` hints.
-   - Every glob in `paths:` must match ≥ 1 tracked file in the repo.
-3. **`.claude/skills/<workflow>/SKILL.md`** (optional — only when a repeatable multi-step workflow appears ≥ 2 times in training history, e.g., migrations or codegen).
+   - Brief 1-paragraph architecture map (**no** giant directory trees).
+3. **`.claude/rules/*.md`** (fallback only for non-lintable traps when `verigate` is absent — 15–30 lines max, valid `paths:` glob).
+4. **`.claude/skills/<workflow>/SKILL.md`** (optional — repeatable multi-step workflows appearing ≥ 2 times in training history).
 
-Run the static, symbol-freshness, & leakage auditor:
+Run `prune` and the static, symbol-freshness, check self-test, & leakage auditor:
 
 ```bash
+repo-gym prune --repo . --markdown
 repo-gym audit-harness --repo . --strict --markdown
 # Optional: fail on stale backticked paths/symbols against HEAD
 repo-gym audit-harness --repo . --strict --strict-symbols --markdown
 ```
 
-Fix every `ERROR` (`CLAUDE_MD_BLOAT`, `RULE_FRONTMATTER`, `SKILL_FRONTMATTER`, `HOLDOUT_LEAKAGE`, and stale refs under `--strict-symbols`) before running the benchmark.
+Fix every `ERROR` (`CLAUDE_MD_BLOAT`, `RULE_FRONTMATTER`, `SKILL_FRONTMATTER`, `HOLDOUT_LEAKAGE`, `CHECK_SELF_TEST_FAILED`, `HOOK_MISSING`, and stale refs under `--strict-symbols`) before running the benchmark.
 
 ---
 

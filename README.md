@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/nimeetshah0/repo-gym/actions/workflows/ci.yml/badge.svg)](https://github.com/nimeetshah0/repo-gym/actions/workflows/ci.yml)
 
-**Mine your repo's PR history, review comments, and test suite into a verified Claude Code harness—then prove with an isolated A/B PR-replay benchmark whether it actually helps.**
+**Mine your repo's PR history, review comments, and test suite into fast `<2s` automatic Claude Code hooks, compiled checks, and LSP setup—then prove with an isolated A/B PR-replay benchmark whether they actually help.**
 
-You can't fine-tune Claude's weights on a subscription, so **Repo Gym** applies the same training-and-eval loop to your repo's *harness* (`CLAUDE.md`, path-scoped `.claude/rules/`, and optional `.claude/skills/`). It keeps the training digest strictly separated from held-out recent PRs, audits for bloat and leakage, runs baseline vs. treated Claude Code in isolated `/tmp` git worktrees, and rolls back automatically if the harness regresses.
+You can't fine-tune Claude's weights on a subscription, so **Repo Gym** turns mined PR history into deterministic guardrails (`.claude/checks/`, `.claude/hooks/`, `.claude/settings.json`), routes non-lintable traps to `verigate trap`, trims bloated `CLAUDE.md` prose, and A/B benchmarks baseline vs. treated in isolated `/tmp` sandboxes—with byte-exact rollback if anything regresses.
 
 ## How It Works
 
@@ -69,6 +69,10 @@ repo-gym snapshot --repo .
 repo-gym mine --repo . --source auto --limit 80 --holdout-count 5 --markdown
 # Optional: include filtered, pre-cutoff review-bot learnings
 repo-gym mine --repo . --learnings-dir /path/to/learnings --markdown
+repo-gym synthesize --repo . --trees 6 --workers 3 --markdown
+repo-gym compile-rules --repo . --markdown
+repo-gym init-hooks --repo . --markdown
+repo-gym prune --repo . --markdown
 repo-gym audit-harness --repo . --strict --markdown
 repo-gym eval --repo . --test-cmd "pytest {test_files}" --limit 5 --trials 3 --max-turns 40 --markdown
 repo-gym diagnose --repo . --markdown

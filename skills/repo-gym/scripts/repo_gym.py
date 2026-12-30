@@ -30,7 +30,14 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.7.2"
+VERSION = "0.8.0"
+
+_SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+
+import repo_gym_compiler  # noqa: E402
+import repo_gym_hooks  # noqa: E402
 
 _GIT_WORKTREE_LOCK = threading.Lock()
 
@@ -223,6 +230,15 @@ TEST_DIR_NAMES = {"test", "tests", "__tests__", "spec", "specs", "e2e"}
 
 HARNESS_RULE_GLOB = ".claude/rules"
 HARNESS_SKILL_GLOB = ".claude/skills"
+HARNESS_SETTINGS_FILE = ".claude/settings.json"
+HARNESS_HOOKS_GLOB = ".claude/hooks"
+HARNESS_CHECKS_GLOB = ".claude/checks"
+HARNESS_EXACT_FILES = (*ROOT_HARNESS_FILES, HARNESS_SETTINGS_FILE)
+HARNESS_DIRS = (HARNESS_RULE_GLOB, HARNESS_SKILL_GLOB, HARNESS_HOOKS_GLOB, HARNESS_CHECKS_GLOB)
+
+
+def harness_git_pathspec_excludes() -> List[str]:
+    return [f":!{p}" for p in HARNESS_EXACT_FILES] + [f":!{d}" for d in HARNESS_DIRS]
 
 
 class RepoGymError(RuntimeError):
@@ -380,25 +396,23 @@ def is_harness_path(rel_path: str) -> bool:
     while norm.startswith("./"):
         norm = norm[2:]
     norm = norm.rstrip("/")
-    return (
-        norm in ROOT_HARNESS_FILES
-        or norm == ".claude"
-        or norm == HARNESS_RULE_GLOB
-        or norm == HARNESS_SKILL_GLOB
-        or norm.startswith(HARNESS_RULE_GLOB + "/")
-        or norm.startswith(HARNESS_SKILL_GLOB + "/")
-    )
+    if norm in HARNESS_EXACT_FILES or norm == ".claude":
+        return True
+    for d in HARNESS_DIRS:
+        if norm == d or norm.startswith(d + "/"):
+            return True
+    return False
 
 
 def collect_harness_files(repo: pathlib.Path) -> Dict[str, bytes]:
     """Return mapping of relative POSIX harness path -> raw bytes."""
     found: Dict[str, bytes] = {}
-    for root_name in ROOT_HARNESS_FILES:
-        root_file = repo / root_name
-        if root_file.is_file():
-            found[root_name] = root_file.read_bytes()
+    for exact_rel in HARNESS_EXACT_FILES:
+        exact_file = repo / exact_rel
+        if exact_file.is_file():
+            found[exact_rel] = exact_file.read_bytes()
 
-    for sub in (HARNESS_RULE_GLOB, HARNESS_SKILL_GLOB):
+    for sub in HARNESS_DIRS:
         base = repo / sub
         if not base.is_dir():
             continue
@@ -805,6 +819,11 @@ def parse_simple_frontmatter(text: str) -> Tuple[Optional[Dict[str, Any]], str, 
 
     body = "\n".join(lines[end_idx + 1 :])
     return data, body, None
+
+
+def glob_match_single(pattern: str, rel_path: str) -> bool:
+    """Match a single POSIX path against a glob pattern supporting **/."""
+    return glob_matches_any(pattern, [rel_path])
 
 
 def glob_matches_any(pattern: str, tracked_files: Sequence[str]) -> bool:
@@ -1304,6 +1323,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     gitignored_harness = check_gitignored_harness_paths(repo) if is_git_repo else []
     state_warn = state_dir_claude_warning(repo, state_dir)
     hints = detect_tooling_hints(repo)
+    tooling = repo_gym_hooks.detect_fast_tooling(repo)
 
     payload = {
         "version": VERSION,
@@ -1325,6 +1345,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "gitignored_harness_paths": gitignored_harness,
         "languages": hints["languages"],
         "test_hints": hints["test_hints"],
+        "tooling": tooling,
     }
 
     if args.json:
@@ -1345,6 +1366,19 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"  WARNING:     gitignored harness path(s): {', '.join(gitignored_harness)}")
         if hints["test_hints"]:
             print(f"  Test hints:  {', '.join(hints['test_hints'])}")
+        print(f"  Fast tooling / LSP:")
+        print(f"    ast-grep:  {tooling['ast_grep'] or 'missing'} | opengrep: {tooling['opengrep'] or 'missing'}")
+        if tooling["typescript"]["has_tsconfig"]:
+            ts_t = tooling["typescript"]
+            print(f"    TS/JS:     tsgo={'ok' if ts_t['tsgo'] else 'missing'}, oxlint={'ok' if ts_t['oxlint'] else 'missing'}, vtsls={'ok' if ts_t['vtsls'] else 'missing'}")
+        if tooling["elixir"]["has_mix"]:
+            ex_t = tooling["elixir"]
+            print(f"    Elixir:    version={ex_t['version'] or 'unknown'} (1.20+={ex_t['gradual_types_1_20']}), credo={ex_t['credo']}, lsp={'ok' if (ex_t['expert'] or ex_t['elixir_ls']) else 'missing'}")
+        print(f"    Hooks/LSP: hooks={'ok' if tooling['claude']['has_repo_gym_hooks'] else 'missing'}, ENABLE_LSP_TOOL={'1' if tooling['claude']['lsp_tool_enabled'] else '0'}")
+        if tooling["recommendations"]:
+            print("  Recommended upgrades:")
+            for rec in tooling["recommendations"][:6]:
+                print(f"    - {rec}")
     return 0 if git_ok and is_git_repo else 1
 
 
@@ -1377,6 +1411,8 @@ def cmd_snapshot(args: argparse.Namespace) -> int:
         "existing_dirs": {
             HARNESS_RULE_GLOB: (repo / HARNESS_RULE_GLOB).is_dir(),
             HARNESS_SKILL_GLOB: (repo / HARNESS_SKILL_GLOB).is_dir(),
+            HARNESS_HOOKS_GLOB: (repo / HARNESS_HOOKS_GLOB).is_dir(),
+            HARNESS_CHECKS_GLOB: (repo / HARNESS_CHECKS_GLOB).is_dir(),
             ".claude": (repo / ".claude").is_dir(),
         },
         "files": entries,
@@ -1425,7 +1461,7 @@ def cmd_rollback(args: argparse.Namespace) -> int:
         restored.append(rel)
 
     existing_dirs = manifest.get("existing_dirs") or {}
-    for rel_dir in (HARNESS_SKILL_GLOB, HARNESS_RULE_GLOB, ".claude"):
+    for rel_dir in (HARNESS_CHECKS_GLOB, HARNESS_HOOKS_GLOB, HARNESS_SKILL_GLOB, HARNESS_RULE_GLOB, ".claude"):
         d = repo / rel_dir
         if not d.is_dir():
             continue
@@ -2751,6 +2787,7 @@ def audit_harness(
     check_symbols: bool = True,
     strict_symbols: bool = False,
     check_all: bool = False,
+    check_hooks: bool = True,
 ) -> Dict[str, Any]:
     files = collect_harness_files(repo)
     backup_files = _load_backup_harness(state_dir)
@@ -2920,6 +2957,69 @@ def audit_harness(
                     f"Referenced symbol `{sref}` was not found in tracked source files.{hint}",
                 )
 
+    # 6. Compiled checks self-test & hook latency audit
+    if check_hooks:
+        pat_rel = f"{HARNESS_CHECKS_GLOB}/patterns.json"
+        if pat_rel in files:
+            try:
+                pdoc = json.loads(files[pat_rel].decode("utf-8", errors="replace"))
+                rules_list = pdoc.get("rules") if isinstance(pdoc, dict) else []
+                if not isinstance(rules_list, list):
+                    add("ERROR", "CHECK_SELF_TEST_FAILED", pat_rel, "'rules' must be a JSON array.")
+                else:
+                    for rule in rules_list:
+                        if not isinstance(rule, dict):
+                            add("ERROR", "CHECK_SELF_TEST_FAILED", pat_rel, "Rule entry must be a JSON object.")
+                            continue
+                        vr = repo_gym_compiler.verify_compiled_rule(
+                            rule,
+                            repo=repo,
+                            tracked_files=tracked,
+                            glob_match_fn=glob_matches_any,
+                            glob_single_fn=glob_match_single,
+                            allow_existing_hits=True,
+                        )
+                        if vr["status"] == "SELF_TEST_FAILED":
+                            add(
+                                "ERROR",
+                                "CHECK_SELF_TEST_FAILED",
+                                pat_rel,
+                                f"Rule `{vr['id']}` failed self-test: {'; '.join(vr['errors'])}",
+                            )
+                        elif vr["status"] == "SKIPPED_ENGINE_MISSING":
+                            add(
+                                "WARN",
+                                "CHECK_ENGINE_MISSING",
+                                pat_rel,
+                                f"Rule `{vr['id']}` skipped: {'; '.join(vr['errors'])}",
+                            )
+            except ValueError as exc:
+                add("ERROR", "CHECK_SELF_TEST_FAILED", pat_rel, f"Invalid JSON: {exc}")
+
+        if HARNESS_SETTINGS_FILE in files:
+            s_raw = files[HARNESS_SETTINGS_FILE].decode("utf-8", errors="replace")
+            if "repo_gym_hook.py" in s_raw:
+                hook_rel = f"{HARNESS_HOOKS_GLOB}/repo_gym_hook.py"
+                hook_path = repo / hook_rel
+                if not hook_path.is_file():
+                    add("ERROR", "HOOK_MISSING", HARNESS_SETTINGS_FILE, f"References `{hook_rel}` but file does not exist.")
+                else:
+                    st_cmd = [sys.executable, str(hook_path), "self-test", "--repo", str(repo)]
+                    sample_prod = next((f for f in tracked if classify_path(f) == "prod"), None)
+                    if sample_prod:
+                        st_cmd.extend(["--sample-file", sample_prod])
+                    try:
+                        h_proc = run_cmd(st_cmd, cwd=repo, timeout=15)
+                        if h_proc.returncode != 0:
+                            add("ERROR", "CHECK_SELF_TEST_FAILED", hook_rel, f"Hook self-test failed: {(h_proc.stderr or h_proc.stdout).strip()[:240]}")
+                        elif h_proc.stdout.strip():
+                            h_res = json.loads(h_proc.stdout)
+                            pm_ms = float(h_res.get("post_edit_ms") or 0.0)
+                            if pm_ms > 2000.0:
+                                add("WARN", "HOOK_TOO_SLOW", hook_rel, f"PostToolUse hook took {pm_ms:.0f}ms (>2000ms budget).")
+                    except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
+                        add("WARN", "HOOK_SELF_TEST_ERROR", hook_rel, f"Could not run hook self-test: {exc}")
+
     errors = [f for f in findings if f["severity"] == "ERROR"]
     warnings = [f for f in findings if f["severity"] == "WARN"]
     fingerprint = compute_harness_fingerprint(files)
@@ -2947,6 +3047,7 @@ def cmd_audit_harness(args: argparse.Namespace) -> int:
         check_symbols=bool(args.check_symbols),
         strict_symbols=bool(args.strict_symbols),
         check_all=bool(args.check_all),
+        check_hooks=bool(args.check_hooks),
     )
 
     if args.json:
@@ -2988,11 +3089,11 @@ def _load_backup_harness(state_dir: pathlib.Path) -> Dict[str, bytes]:
 
 
 def _clear_harness_from_worktree(worktree: pathlib.Path) -> None:
-    for root_name in ROOT_HARNESS_FILES:
-        root_file = worktree / root_name
-        if root_file.is_file():
-            root_file.unlink()
-    for sub in (HARNESS_RULE_GLOB, HARNESS_SKILL_GLOB):
+    for exact_rel in HARNESS_EXACT_FILES:
+        exact_file = worktree / exact_rel
+        if exact_file.is_file():
+            exact_file.unlink()
+    for sub in HARNESS_DIRS:
         d = worktree / sub
         if d.is_dir():
             shutil.rmtree(d)
@@ -3005,7 +3106,13 @@ def _overlay_harness(worktree: pathlib.Path, files: Dict[str, bytes]) -> Set[str
         dst = worktree / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(raw)
-        written.add(rel.replace("\\", "/"))
+        norm_rel = rel.replace("\\", "/")
+        if norm_rel.startswith(HARNESS_HOOKS_GLOB + "/") and norm_rel.endswith((".py", ".sh")):
+            try:
+                dst.chmod(dst.stat().st_mode | 0o111)
+            except OSError:
+                pass
+        written.add(norm_rel)
     return written
 
 
@@ -3407,10 +3514,7 @@ def _run_preflight_task(
 def _capture_sandbox_diff(wt_path: pathlib.Path, overlaid: Set[str]) -> str:
     """Capture tracked + untracked non-harness changes made by the agent."""
     diff_proc = run_cmd(
-        [
-            "git", "diff", "--binary", "--", ".",
-            ":!CLAUDE.md", ":!AGENTS.md", f":!{HARNESS_RULE_GLOB}", f":!{HARNESS_SKILL_GLOB}",
-        ],
+        ["git", "diff", "--binary", "--", ".", *harness_git_pathspec_excludes()],
         cwd=wt_path,
     )
     parts: List[str] = [diff_proc.stdout] if diff_proc.stdout.strip() else []
@@ -3528,6 +3632,14 @@ def _run_single_trial(
         if workers_total > 1 and "mix" in test_cmd_tmpl and "MIX_TEST_PARTITION" not in env:
             env["MIX_TEST_PARTITION"] = str(worker_id)
 
+        hook_log_path: Optional[pathlib.Path] = None
+        if transcripts_dir is not None:
+            transcripts_dir.mkdir(parents=True, exist_ok=True)
+            hook_log_path = transcripts_dir / f"{task['id']}-{arm_name}-t{trial_idx}.hooks.jsonl"
+            if hook_log_path.exists():
+                hook_log_path.unlink()
+            env["REPO_GYM_HOOK_LOG"] = str(hook_log_path)
+
         timed_out = False
         agent_stdout = ""
         agent_stderr = ""
@@ -3587,11 +3699,35 @@ def _run_single_trial(
             else 0.0
         )
 
+        # Parse optional hook telemetry emitted during this trial
+        hooks_fired = 0
+        hooks_blocked = 0
+        hook_rules_triggered: Set[str] = set()
+        hook_durations: List[float] = []
+        if hook_log_path is not None and hook_log_path.is_file():
+            try:
+                for h_line in hook_log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    h_line = h_line.strip()
+                    if not h_line:
+                        continue
+                    try:
+                        h_rec = json.loads(h_line)
+                    except ValueError:
+                        continue
+                    if not isinstance(h_rec, dict):
+                        continue
+                    hooks_fired += 1
+                    if h_rec.get("blocked"):
+                        hooks_blocked += 1
+                    for hr in h_rec.get("rule_ids") or []:
+                        hook_rules_triggered.add(str(hr))
+                    if isinstance(h_rec.get("duration_ms"), (int, float)):
+                        hook_durations.append(float(h_rec["duration_ms"]))
+            except OSError:
+                pass
+
         # Diff stat & full patch capture (saved by default before test restoration & cleanup)
-        diff_args = [
-            "git", "diff", "--stat", "--", ".",
-            ":!CLAUDE.md", ":!AGENTS.md", f":!{HARNESS_RULE_GLOB}", f":!{HARNESS_SKILL_GLOB}",
-        ]
+        diff_args = ["git", "diff", "--stat", "--", ".", *harness_git_pathspec_excludes()]
         diff_stat_proc = run_cmd(diff_args, cwd=wt_path)
         diff_path_str: Optional[str] = None
         if diffs_dir is not None:
@@ -3648,6 +3784,10 @@ def _run_single_trial(
             "rules_loaded": loaded_info["rules_loaded"],
             "rules_loaded_explicit": loaded_info["rules_loaded_explicit"],
             "rule_conflicts": rule_conflicts,
+            "hooks_fired": hooks_fired,
+            "hooks_blocked": hooks_blocked,
+            "hook_rules_triggered": sorted(hook_rules_triggered),
+            "hook_mean_ms": round(statistics.fmean(hook_durations), 2) if hook_durations else None,
         }
     finally:
         _run_teardown(
@@ -3881,6 +4021,16 @@ def render_scorecard_markdown(report: Dict[str, Any]) -> str:
     if report.get("no_harm") and sc.get("regressed_by_harness", 0) > 0:
         lines.append(
             f"- **Warning (`--no-harm`):** Treated harness regressed {sc['regressed_by_harness']} trial(s) that baseline passed."
+        )
+    htel = report.get("hook_telemetry")
+    if isinstance(htel, dict) and htel.get("total_fired", 0) > 0:
+        rules_map = htel.get("rules_triggered") or {}
+        top_rules = ", ".join(f"`{k}` ({v}x)" for k, v in sorted(rules_map.items(), key=lambda kv: (-kv[1], kv[0]))[:5])
+        suffix = f" | Rules: {top_rules}" if top_rules else ""
+        mean_ms = f" | Avg `{htel['mean_ms']}ms`" if htel.get("mean_ms") is not None else ""
+        lines.append(
+            f"- **Hook telemetry (treated):** {htel['total_fired']} fired, {htel['total_blocked']} blocked across "
+            f"{htel.get('treated_trials_with_hooks', 0)} trial(s){mean_ms}{suffix}"
         )
     for w_msg in report.get("warnings") or []:
         lines.append(f"- **Warning:** {w_msg}")
@@ -4405,6 +4555,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if rule_globs:
         rule_coverage = _compute_rule_coverage(validated, rule_globs, results=results)
     rule_conflicts_all: List[Dict[str, Any]] = []
+    ht_fired = 0
+    ht_blocked = 0
+    ht_trials_with_hooks = 0
+    ht_rules_counter: collections.Counter[str] = collections.Counter()
+    ht_durations: List[float] = []
     for row in results:
         lbl = str(row.get("label") or row.get("id") or "")
         for arm_k in arms_to_run:
@@ -4416,6 +4571,24 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         "trial": int(tt.get("trial") or 1),
                         "excerpt": excerpt,
                     })
+                if arm_k == "treated":
+                    hf = int(tt.get("hooks_fired") or 0)
+                    hb = int(tt.get("hooks_blocked") or 0)
+                    if hf > 0:
+                        ht_trials_with_hooks += 1
+                    ht_fired += hf
+                    ht_blocked += hb
+                    for hr in tt.get("hook_rules_triggered") or []:
+                        ht_rules_counter[str(hr)] += 1
+                    if tt.get("hook_mean_ms") is not None:
+                        ht_durations.append(float(tt["hook_mean_ms"]))
+    hook_telemetry = {
+        "treated_trials_with_hooks": ht_trials_with_hooks,
+        "total_fired": ht_fired,
+        "total_blocked": ht_blocked,
+        "mean_ms": round(statistics.fmean(ht_durations), 2) if ht_durations else None,
+        "rules_triggered": dict(ht_rules_counter),
+    }
 
     scorecard = compute_scorecard(results)
     eval_cost_usd = round(float(scorecard.get("total_cost_usd") or 0.0), 4)
@@ -4455,6 +4628,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "warnings": eval_warnings,
         "rule_coverage": rule_coverage,
         "rule_conflicts": rule_conflicts_all,
+        "hook_telemetry": hook_telemetry,
         "diffs_dir": str(diffs_dir),
         "transcripts_dir": str(transcripts_dir),
         "allowed_tools": allowed_tools,
@@ -5928,15 +6102,144 @@ def build_navigation_guide(
         scored_comments.sort(key=lambda pair: (-pair[0], pair[1]["id"]))
         review_lessons = [item for _sc, item in scored_comments[:5]]
 
+    struct_info = build_structural_neighbors(repo, tracked, [e["file"] for e in entrypoints])
     return {
         "repo": str(repo),
         "task": task,
         "has_train_graph": graph_path.is_file(),
         "entrypoints": entrypoints,
+        "structural_callers": struct_info["structural_callers"],
+        "structural_callees": struct_info["structural_callees"],
         "cochange_neighbors": cochange_neighbors,
         "hotspots": hotspots,
         "active_rules": active_rules,
         "review_lessons": review_lessons,
+    }
+
+
+def build_structural_neighbors(
+    repo: pathlib.Path,
+    tracked: Sequence[str],
+    target_files: Sequence[str],
+    max_scan_files: int = 2500,
+    max_results: int = 8,
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Fault-tolerant regex/AST-free 1-hop caller/callee graph for Elixir, TS/JS, and Python."""
+    target_set = {t.replace("\\", "/") for t in target_files if t}
+    if not target_set:
+        return {"structural_callers": [], "structural_callees": []}
+
+    elixir_defmod_re = re.compile(r"^\s*defmodule\s+([A-Z][A-Za-z0-9_.]*)\b", re.MULTILINE)
+    elixir_ref_re = re.compile(r"^\s*(?:alias|import|use)\s+([A-Z][A-Za-z0-9_.]*)", re.MULTILINE)
+    ts_import_re = re.compile(r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]|require\(\s*['"]([^'"]+)['"]\s*\)""")
+    py_import_re = re.compile(r"^\s*(?:from\s+([A-Za-z0-9_.]+)\s+import|import\s+([A-Za-z0-9_.]+))", re.MULTILINE)
+
+    scan_files = [f for f in tracked if pathlib.PurePosixPath(f).suffix.lower() in SOURCE_CODE_EXTS][:max_scan_files]
+    tracked_set = set(scan_files) | target_set
+    ex_mod_to_file: Dict[str, str] = {}
+    py_mod_to_file: Dict[str, str] = {}
+    file_texts: Dict[str, str] = {}
+
+    for rel in scan_files:
+        p = repo / rel
+        if not p.is_file():
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        txt = raw.decode("utf-8", errors="replace")
+        file_texts[rel] = txt
+        ext = pathlib.PurePosixPath(rel).suffix.lower()
+        if ext in (".ex", ".exs"):
+            for m in elixir_defmod_re.finditer(txt):
+                ex_mod_to_file[m.group(1)] = rel
+        elif ext == ".py":
+            mod = rel[:-3].replace("/", ".")
+            py_mod_to_file[mod] = rel
+            if mod.endswith(".__init__"):
+                py_mod_to_file[mod[:-9]] = rel
+
+    def _resolve_ts(src_rel: str, spec: str) -> Optional[str]:
+        if spec.startswith(("./", "../")):
+            base = (pathlib.PurePosixPath(src_rel).parent / spec)
+            norm = pathlib.PurePosixPath(os.path.normpath(str(base))).as_posix()
+        elif spec.startswith(("@/", "~/")):
+            norm = spec[2:]
+        else:
+            return None
+        candidates = [norm]
+        if norm.endswith((".js", ".jsx")):
+            stem = norm.rsplit(".", 1)[0]
+            candidates.extend([f"{stem}.ts", f"{stem}.tsx"])
+        for ext in (".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs"):
+            candidates.append(f"{norm}{ext}")
+            candidates.append(f"{norm}/index{ext}")
+        for c in candidates:
+            if c in tracked_set:
+                return c
+            if f"src/{c}" in tracked_set:
+                return f"src/{c}"
+        return None
+
+    edges_out: Dict[str, Set[str]] = collections.defaultdict(set)
+    edges_in: Dict[str, Set[str]] = collections.defaultdict(set)
+
+    for rel, txt in file_texts.items():
+        ext = pathlib.PurePosixPath(rel).suffix.lower()
+        deps: Set[str] = set()
+        if ext in (".ex", ".exs"):
+            for m in elixir_ref_re.finditer(txt):
+                dst = ex_mod_to_file.get(m.group(1))
+                if dst and dst != rel:
+                    deps.add(dst)
+        elif ext in (".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"):
+            for m in ts_import_re.finditer(txt):
+                spec = m.group(1) or m.group(2) or ""
+                dst = _resolve_ts(rel, spec)
+                if dst and dst != rel:
+                    deps.add(dst)
+        elif ext == ".py":
+            for m in py_import_re.finditer(txt):
+                mod = (m.group(1) or m.group(2) or "").lstrip(".")
+                if not mod:
+                    continue
+                dst = py_mod_to_file.get(mod)
+                if not dst:
+                    parts = mod.split(".")
+                    dst = py_mod_to_file.get(parts[-1])
+                if dst and dst != rel:
+                    deps.add(dst)
+        for dst in deps:
+            edges_out[rel].add(dst)
+            edges_in[dst].add(rel)
+
+    caller_hits: collections.Counter[str] = collections.Counter()
+    caller_via: Dict[str, List[str]] = collections.defaultdict(list)
+    callee_hits: collections.Counter[str] = collections.Counter()
+    callee_via: Dict[str, List[str]] = collections.defaultdict(list)
+
+    for tf in sorted(target_set):
+        for c in sorted(edges_in.get(tf) or ()):
+            if c not in target_set:
+                caller_hits[c] += 1
+                caller_via[c].append(tf)
+        for c in sorted(edges_out.get(tf) or ()):
+            if c not in target_set:
+                callee_hits[c] += 1
+                callee_via[c].append(tf)
+
+    return {
+        "structural_callers": [
+            {"file": f, "count": int(cnt), "via": caller_via[f][:3]}
+            for f, cnt in caller_hits.most_common(max_results)
+        ],
+        "structural_callees": [
+            {"file": f, "count": int(cnt), "via": callee_via[f][:3]}
+            for f, cnt in callee_hits.most_common(max_results)
+        ],
     }
 
 
@@ -5955,6 +6258,14 @@ def render_guide_markdown(guide: Dict[str, Any]) -> str:
             lines.append(f"- `{ep['file']}` (score={ep['score']}, {', '.join(ep['reasons'])}){hs}")
     else:
         lines.append("- No direct keyword matches found; try passing `--files <path>`.")
+    if guide.get("structural_callers"):
+        lines.extend(["", "#### Structural Callers / Importers (1-hop)"])
+        for sc in guide["structural_callers"]:
+            lines.append(f"- `{sc['file']}` (imports {', '.join(f'`{w}`' for w in sc['via'])})")
+    if guide.get("structural_callees"):
+        lines.extend(["", "#### Structural Callees / Imports (1-hop)"])
+        for sc in guide["structural_callees"]:
+            lines.append(f"- `{sc['file']}` (used by {', '.join(f'`{w}`' for w in sc['via'])})")
     if guide.get("cochange_neighbors"):
         lines.extend(["", "#### Co-Change Neighbors (Edit Together History)"])
         for nb in guide["cochange_neighbors"]:
@@ -6727,6 +7038,215 @@ def cmd_probe(args: argparse.Namespace) -> int:
 # Argument Parser & Entry Point
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Subcommands: init-hooks, compile-rules, prune (v0.8.0)
+# ---------------------------------------------------------------------------
+
+def cmd_init_hooks(args: argparse.Namespace) -> int:
+    repo = pathlib.Path(args.repo).resolve()
+    res = repo_gym_hooks.init_hooks(
+        repo=repo,
+        with_stop_tests=bool(args.with_stop_tests),
+        stop_test_cmd=args.stop_test_cmd,
+        enable_lsp=bool(args.enable_lsp),
+        max_stop_rounds=int(args.max_stop_rounds),
+        block_suppressions=bool(args.block_suppressions),
+        force=bool(args.force),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(repo_gym_hooks.render_init_hooks_markdown(res))
+    return 0
+
+
+def cmd_compile_rules(args: argparse.Namespace) -> int:
+    repo = pathlib.Path(args.repo).resolve()
+    state_dir = resolve_state_dir(repo, args.state_dir)
+    tracked = git_tracked_files(repo)
+    candidates_path = pathlib.Path(args.candidates_file).resolve() if args.candidates_file else None
+    empty_mcp_path = state_dir / "empty_mcp.json"
+    if not empty_mcp_path.is_file():
+        empty_mcp_path.parent.mkdir(parents=True, exist_ok=True)
+        empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
+
+    def _llm_call(prompt: str) -> str:
+        proc = _run_prompt_with_provider(
+            provider="claude",
+            bin_path=str(args.claude_cmd),
+            prompt=prompt,
+            cwd=repo,
+            empty_mcp_path=empty_mcp_path,
+            model=args.model,
+            timeout=int(args.timeout),
+        )
+        return proc.stdout if proc.returncode == 0 else ""
+
+    report = repo_gym_compiler.run_compile_rules(
+        repo=repo,
+        state_dir=state_dir,
+        tracked_files=tracked,
+        glob_match_fn=glob_matches_any,
+        glob_single_fn=glob_match_single,
+        candidates_file=candidates_path,
+        use_llm=not bool(args.no_llm),
+        llm_runner=_llm_call if not args.no_llm else None,
+        extract_json_fn=_extract_json_object,
+        max_existing_files=int(args.max_existing_files),
+        max_existing_ratio=float(args.max_existing_ratio),
+        apply_verigate=not bool(args.no_verigate_apply),
+        fallback_rules=bool(args.fallback_rules),
+        dry_run=bool(args.dry_run),
+    )
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(repo_gym_compiler.render_compile_rules_markdown(report))
+    return 0
+
+
+def run_prune(
+    repo: pathlib.Path,
+    state_dir: pathlib.Path,
+    max_root_lines: int = 100,
+    apply_changes: bool = False,
+) -> Dict[str, Any]:
+    """Identify bloated root docs and redundant/unloaded .claude/rules/*.md files."""
+    repo = repo.resolve()
+    files = collect_harness_files(repo)
+    bloated_roots: List[Dict[str, Any]] = []
+    for root_name in ROOT_HARNESS_FILES:
+        if root_name not in files:
+            continue
+        text = files[root_name].decode("utf-8", errors="replace")
+        line_count = len(text.splitlines())
+        tree_lines = sum(1 for ln in text.splitlines() if TREE_LINE_RE.search(ln))
+        if line_count > max_root_lines or tree_lines > 10:
+            bloated_roots.append({
+                "path": root_name,
+                "lines": line_count,
+                "target_max_lines": max_root_lines,
+                "tree_lines": tree_lines,
+                "suggestion": f"Trim {root_name} to <= {max_root_lines} lines; move lintable invariants into `.claude/checks/` and traps into `verigate trap`.",
+            })
+
+    probe_redundant: Set[str] = set()
+    probe_report_path = state_dir / "probe" / "report.json"
+    if probe_report_path.is_file():
+        try:
+            pdata = read_json(probe_report_path)
+            for rr in pdata.get("rules") or pdata.get("results") or []:
+                if isinstance(rr, dict) and str(rr.get("verdict") or "") == "PRUNE_REDUNDANT":
+                    rp = rr.get("rule") or rr.get("rule_path") or rr.get("path")
+                    if rp:
+                        probe_redundant.add(_strip_dot_slash(str(rp)))
+        except (OSError, ValueError):
+            pass
+
+    never_loaded: Set[str] = set()
+    latest_eval_path = state_dir / "runs" / "latest.json"
+    if latest_eval_path.is_file():
+        try:
+            edata = read_json(latest_eval_path)
+            rcov = edata.get("rule_coverage") or {}
+            for nl in rcov.get("never_loaded_rules") or []:
+                never_loaded.add(_strip_dot_slash(str(nl)))
+        except (OSError, ValueError):
+            pass
+
+    compiled_keywords: Dict[str, Set[str]] = {}
+    pat_rel = f"{HARNESS_CHECKS_GLOB}/patterns.json"
+    if pat_rel in files:
+        try:
+            pdoc = json.loads(files[pat_rel].decode("utf-8", errors="replace"))
+            for r in (pdoc.get("rules") or []) if isinstance(pdoc, dict) else []:
+                if isinstance(r, dict) and r.get("id"):
+                    toks = {t.lower() for t in WORD_TOKEN_RE.findall(str(r.get("id")) + " " + str(r.get("message") or "")) if len(t) >= 4 and t.lower() not in STOP_TOKENS}
+                    compiled_keywords[str(r["id"])] = toks
+        except ValueError:
+            pass
+
+    rule_candidates: List[Dict[str, Any]] = []
+    for rel in sorted(files.keys()):
+        if not (rel.startswith(HARNESS_RULE_GLOB + "/") and rel.endswith(".md")):
+            continue
+        reasons: List[str] = []
+        removable = False
+        if rel in probe_redundant:
+            reasons.append("PRUNE_REDUNDANT in probe/report.json")
+            removable = True
+        if rel in never_loaded:
+            reasons.append("never_loaded in runs/latest.json")
+        rtext = files[rel].decode("utf-8", errors="replace")
+        rtoks = {t.lower() for t in WORD_TOKEN_RE.findall(rtext) if len(t) >= 4 and t.lower() not in STOP_TOKENS}
+        overlaps = [cid for cid, ctoks in compiled_keywords.items() if len(ctoks) >= 2 and len(ctoks & rtoks) >= max(2, len(ctoks) // 2 + 1)]
+        if overlaps:
+            reasons.append(f"overlaps compiled check(s): {', '.join(overlaps[:3])}")
+        if reasons:
+            rule_candidates.append({
+                "path": rel,
+                "removable": removable,
+                "reasons": reasons,
+            })
+
+    removed: List[str] = []
+    if apply_changes:
+        manifest_path = state_dir / "backup" / "manifest.json"
+        if not manifest_path.is_file():
+            raise RepoGymError(
+                f"Cannot run `prune --apply` without a snapshot at {manifest_path}. Run `repo-gym snapshot` first.",
+                code="NO_SNAPSHOT",
+            )
+        for rc in rule_candidates:
+            if rc["removable"]:
+                fp = repo / rc["path"]
+                if fp.is_file():
+                    fp.unlink()
+                    removed.append(rc["path"])
+
+    return {
+        "repo": str(repo),
+        "apply": apply_changes,
+        "max_root_lines": max_root_lines,
+        "bloated_roots": bloated_roots,
+        "rule_candidates": rule_candidates,
+        "removed": removed,
+    }
+
+
+def render_prune_markdown(res: Dict[str, Any]) -> str:
+    lines = [
+        f"### repo-gym prune{' (applied)' if res.get('apply') else ' (dry-run)'}",
+        "",
+        f"- **Bloated root docs (> {res.get('max_root_lines', 100)} lines):** {len(res.get('bloated_roots') or [])}",
+        f"- **Rule candidates:** {len(res.get('rule_candidates') or [])} | **Removed:** {len(res.get('removed') or [])}",
+    ]
+    for br in res.get("bloated_roots") or []:
+        lines.append(f"- **`{br['path']}`:** {br['lines']} lines (tree lines: {br['tree_lines']}) — {br['suggestion']}")
+    for rc in res.get("rule_candidates") or []:
+        tag = "REMOVED" if rc["path"] in (res.get("removed") or []) else ("SAFE_REMOVE" if rc["removable"] else "REVIEW")
+        lines.append(f"- **[{tag}]** `{rc['path']}` — {'; '.join(rc['reasons'])}")
+    if not res.get("bloated_roots") and not res.get("rule_candidates"):
+        lines.append("- Harness looks lean; no bloat or redundant rules detected.")
+    return "\n".join(lines)
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    repo = pathlib.Path(args.repo).resolve()
+    state_dir = resolve_state_dir(repo, args.state_dir)
+    res = run_prune(
+        repo=repo,
+        state_dir=state_dir,
+        max_root_lines=int(args.max_root_lines),
+        apply_changes=bool(args.apply),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(render_prune_markdown(res))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="repo-gym",
@@ -6774,13 +7294,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--markdown", action="store_true")
     p_mine.set_defaults(func=cmd_mine)
 
-    p_aud = sub.add_parser("audit-harness", help="Audit harness bloat, frontmatter, globs, symbol freshness, and holdout leakage.")
+    p_aud = sub.add_parser("audit-harness", help="Audit harness bloat, frontmatter, globs, symbol freshness, checks self-tests, and holdout leakage.")
     p_aud.add_argument("--repo", default=".")
     p_aud.add_argument("--state-dir", default=None)
     p_aud.add_argument("--max-claude-md-lines", type=int, default=150)
     p_aud.add_argument("--check-symbols", dest="check_symbols", action="store_true", default=True, help="Check backticked paths/symbols against HEAD.")
     p_aud.add_argument("--no-check-symbols", dest="check_symbols", action="store_false")
     p_aud.add_argument("--strict-symbols", action="store_true", help="Treat stale path/symbol references as ERRORs.")
+    p_aud.add_argument("--check-hooks", dest="check_hooks", action="store_true", default=True, help="Run .claude/checks self-tests and hook latency check.")
+    p_aud.add_argument("--no-check-hooks", dest="check_hooks", action="store_false")
     p_aud.add_argument("--check-all", action="store_true", help="Also audit unchanged snapshot harness files.")
     p_aud.add_argument("--strict", action="store_true")
     p_aud.add_argument("--json", action="store_true")
@@ -6902,7 +7424,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_syn.add_argument("--markdown", action="store_true")
     p_syn.set_defaults(func=cmd_synthesize)
 
-    p_guide = sub.add_parser("guide", help="Spatio-temporal task navigation brief (entrypoints, co-change, hotspots, rules, reviews).")
+    p_guide = sub.add_parser("guide", help="Spatio-temporal task navigation brief (entrypoints, callers/callees, co-change, hotspots, rules, reviews).")
     p_guide.add_argument("--repo", default=".")
     p_guide.add_argument("--state-dir", default=None)
     p_guide.add_argument("--task", default="", help="Task description or keywords.")
@@ -6911,6 +7433,46 @@ def build_parser() -> argparse.ArgumentParser:
     p_guide.add_argument("--json", action="store_true")
     p_guide.add_argument("--markdown", action="store_true")
     p_guide.set_defaults(func=cmd_guide)
+
+    p_hooks = sub.add_parser("init-hooks", help="Install standalone <2s Claude Code hooks and ENABLE_LSP_TOOL=1 into .claude/settings.json.")
+    p_hooks.add_argument("--repo", default=".")
+    p_hooks.add_argument("--with-stop-tests", action="store_true", help="Also run targeted stale/changed tests in the Stop hook (opt-in).")
+    p_hooks.add_argument("--stop-test-cmd", default=None, help="Custom test command for Stop hook (opt-in).")
+    p_hooks.add_argument("--enable-lsp", dest="enable_lsp", action="store_true", default=True)
+    p_hooks.add_argument("--no-enable-lsp", dest="enable_lsp", action="store_false")
+    p_hooks.add_argument("--max-stop-rounds", type=int, default=2, help="Max automatic Stop hook repair rounds (default: 2).")
+    p_hooks.add_argument("--block-suppressions", dest="block_suppressions", action="store_true", default=True)
+    p_hooks.add_argument("--no-block-suppressions", dest="block_suppressions", action="store_false")
+    p_hooks.add_argument("--force", action="store_true", help="Overwrite existing config.json/patterns.json.")
+    p_hooks.add_argument("--json", action="store_true")
+    p_hooks.add_argument("--markdown", action="store_true")
+    p_hooks.set_defaults(func=cmd_init_hooks)
+
+    p_cmp = sub.add_parser("compile-rules", help="Compile mined PR review lessons into self-tested .claude/checks/ rules or verigate traps.")
+    p_cmp.add_argument("--repo", default=".")
+    p_cmp.add_argument("--state-dir", default=None)
+    p_cmp.add_argument("--candidates-file", default=None, help="Optional JSON file of rules/traps/clusters (default: synthesis/report.json).")
+    p_cmp.add_argument("--no-llm", action="store_true", help="Validate supplied rules deterministically without calling Claude CLI.")
+    p_cmp.add_argument("--claude-cmd", default="claude")
+    p_cmp.add_argument("--model", default=None)
+    p_cmp.add_argument("--timeout", type=int, default=120)
+    p_cmp.add_argument("--max-existing-files", type=int, default=10)
+    p_cmp.add_argument("--max-existing-ratio", type=float, default=0.15)
+    p_cmp.add_argument("--no-verigate-apply", action="store_true", help="Emit verigate trap add commands without running them.")
+    p_cmp.add_argument("--fallback-rules", action="store_true", help="Write terse .claude/rules/repo-gym-traps.md if verigate is unavailable.")
+    p_cmp.add_argument("--dry-run", action="store_true")
+    p_cmp.add_argument("--json", action="store_true")
+    p_cmp.add_argument("--markdown", action="store_true")
+    p_cmp.set_defaults(func=cmd_compile_rules)
+
+    p_pru = sub.add_parser("prune", help="Find bloated root docs and redundant/unloaded .claude/rules/*.md files.")
+    p_pru.add_argument("--repo", default=".")
+    p_pru.add_argument("--state-dir", default=None)
+    p_pru.add_argument("--max-root-lines", type=int, default=100)
+    p_pru.add_argument("--apply", action="store_true", help="Delete PRUNE_REDUNDANT .claude/rules/*.md files (requires snapshot).")
+    p_pru.add_argument("--json", action="store_true")
+    p_pru.add_argument("--markdown", action="store_true")
+    p_pru.set_defaults(func=cmd_prune)
 
     return parser
 

@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.7.2", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.8.0", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -2051,6 +2051,386 @@ class TestV050Features(unittest.TestCase):
             self.assertEqual(rep_nh["scorecard"]["regressed_by_harness"], 1)
             md_nh = repo_gym.render_scorecard_markdown(rep_nh)
             self.assertIn("no-harm", md_nh)
+
+
+class TestV080HooksAndCompiler(unittest.TestCase):
+    def _run_hook(self, repo: pathlib.Path, subcmd: str, payload: dict, env: dict | None = None) -> subprocess.CompletedProcess:
+        hook = repo / ".claude" / "hooks" / "repo_gym_hook.py"
+        full_env = dict(os.environ)
+        if env:
+            full_env.update(env)
+        return subprocess.run(
+            [sys.executable, str(hook), subcmd],
+            cwd=str(repo),
+            input=json.dumps(payload),
+            capture_output=True,
+            text=True,
+            env=full_env,
+            timeout=10,
+        )
+
+    def test_init_hooks_merge_idempotent_and_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "src").mkdir(parents=True)
+            (repo / "src" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (repo / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+            (repo / ".claude").mkdir(parents=True)
+            orig_settings = {
+                "permissions": {"allow": ["Bash(npm test)"]},
+                "env": {"CUSTOM_FLAG": "yes"},
+                "hooks": {
+                    "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo custom"}]}]
+                },
+            }
+            orig_bytes = (json.dumps(orig_settings, indent=2) + "\n").encode("utf-8")
+            (repo / ".claude" / "settings.json").write_bytes(orig_bytes)
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            rc = repo_gym.main(["init-hooks", "--repo", str(repo), "--json"])
+            self.assertEqual(rc, 0)
+            merged_once = json.loads((repo / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(merged_once["permissions"], {"allow": ["Bash(npm test)"]})
+            self.assertEqual(merged_once["env"]["CUSTOM_FLAG"], "yes")
+            self.assertEqual(merged_once["env"]["ENABLE_LSP_TOOL"], "1")
+            self.assertEqual(len(merged_once["hooks"]["PreToolUse"]), 2)
+
+            # Second init-hooks must stay idempotent
+            repo_gym.main(["init-hooks", "--repo", str(repo), "--json"])
+            merged_twice = json.loads((repo / ".claude" / "settings.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(merged_twice["hooks"]["PreToolUse"]), 2)
+            self.assertEqual(len(merged_twice["hooks"]["PostToolUse"]), 1)
+            self.assertEqual(len(merged_twice["hooks"]["Stop"]), 1)
+
+            # Rollback restores settings.json byte-for-byte and removes hooks/checks
+            repo_gym.main(["rollback", "--repo", str(repo), "--state-dir", str(state_dir)])
+            self.assertEqual((repo / ".claude" / "settings.json").read_bytes(), orig_bytes)
+            self.assertFalse((repo / ".claude" / "hooks").exists())
+            self.assertFalse((repo / ".claude" / "checks").exists())
+
+    def test_pre_tool_guard_suppressions_and_protected_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            (repo / "lib").mkdir(parents=True)
+            _git(repo, "init")
+            repo_gym.main(["init-hooks", "--repo", str(repo)])
+            cfg = json.loads((repo / ".claude" / "checks" / "config.json").read_text(encoding="utf-8"))
+            cfg["protected_paths"] = ["config/secrets/**"]
+            (repo / ".claude" / "checks" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            # Newly added @safety_assured is blocked
+            p_deny = self._run_hook(repo, "pre-tool", {
+                "cwd": str(repo),
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "lib/mig.ex",
+                    "old_string": "def change do\n  :ok\nend",
+                    "new_string": "def change do\n  @safety_assured\n  :ok\nend",
+                },
+            })
+            self.assertEqual(p_deny.returncode, 0)
+            out = json.loads(p_deny.stdout)
+            self.assertEqual(out["hookSpecificOutput"]["permissionDecision"], "deny")
+
+            # Unrelated edit when @safety_assured already existed is allowed
+            p_allow = self._run_hook(repo, "pre-tool", {
+                "cwd": str(repo),
+                "tool_name": "Edit",
+                "tool_input": {
+                    "file_path": "lib/mig.ex",
+                    "old_string": "@safety_assured\n  x = 1",
+                    "new_string": "@safety_assured\n  x = 2",
+                },
+            })
+            self.assertEqual(p_allow.stdout.strip(), "")
+
+            # Protected path write is denied
+            p_prot = self._run_hook(repo, "pre-tool", {
+                "cwd": str(repo),
+                "tool_name": "Write",
+                "tool_input": {"file_path": "config/secrets/prod.yml", "content": "a: 1\n"},
+            })
+            self.assertEqual(json.loads(p_prot.stdout)["hookSpecificOutput"]["permissionDecision"], "deny")
+
+    def test_post_edit_remediation_three_strike_and_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            hook_log = pathlib.Path(tmp) / "hooks.jsonl"
+            (repo / "lib").mkdir(parents=True)
+            target = repo / "lib" / "auth.ex"
+            target.write_text('def login(params), do: Logger.info("login #{inspect(params)}")\n', encoding="utf-8")
+            _git(repo, "init")
+            repo_gym.main(["init-hooks", "--repo", str(repo)])
+            patterns = {
+                "version": "1",
+                "rules": [{
+                    "id": "no-logger-params",
+                    "engine": "pattern",
+                    "paths": ["lib/**"],
+                    "pattern": r"Logger\.info\(.*params",
+                    "message": "Do not log raw params (PII risk).",
+                    "fix": "Log only `user_id` via SafeLogger.info/1.",
+                    "tests": {
+                        "must_match": ['Logger.info("x #{inspect(params)}")'],
+                        "must_not_match": ['SafeLogger.info(user_id: user.id)'],
+                    },
+                }],
+            }
+            (repo / ".claude" / "checks" / "patterns.json").write_text(json.dumps(patterns), encoding="utf-8")
+
+            env = {"REPO_GYM_HOOK_LOG": str(hook_log)}
+            out3 = {}
+            for _ in range(3):
+                proc = self._run_hook(repo, "post-edit", {
+                    "cwd": str(repo),
+                    "session_id": "sess-1",
+                    "tool_name": "Edit",
+                    "tool_input": {"file_path": str(target)},
+                }, env=env)
+                self.assertEqual(proc.returncode, 0)
+                out3 = json.loads(proc.stdout)
+                self.assertEqual(out3["decision"], "block")
+                self.assertIn("Violation:", out3["reason"])
+                self.assertIn("Fix:", out3["reason"])
+            self.assertIn("3-strike thrash guard", out3["reason"])
+
+            # Clean file passes and logs blocked=False
+            target.write_text("def login(user), do: SafeLogger.info(user_id: user.id)\n", encoding="utf-8")
+            p_ok = self._run_hook(repo, "post-edit", {
+                "cwd": str(repo),
+                "session_id": "sess-1",
+                "tool_name": "Edit",
+                "tool_input": {"file_path": str(target)},
+            }, env=env)
+            self.assertEqual(p_ok.stdout.strip(), "")
+            tel_lines = [json.loads(ln) for ln in hook_log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(tel_lines), 4)
+            self.assertTrue(tel_lines[0]["blocked"])
+            self.assertFalse(tel_lines[3]["blocked"])
+
+    def test_stop_hook_compression_and_two_round_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            (repo / "src").mkdir(parents=True)
+            app = repo / "src" / "app.py"
+            app.write_text("x = 1\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            repo_gym.main(["init-hooks", "--repo", str(repo)])
+
+            # Clean tree exits silently
+            p_clean = self._run_hook(repo, "stop", {"cwd": str(repo), "session_id": "stop-s1"})
+            self.assertEqual(p_clean.stdout.strip(), "")
+
+            # Configure a noisy failing stop check
+            noisy_script = pathlib.Path(tmp) / "noisy_fail.py"
+            noisy_script.write_text(
+                "import sys\n"
+                "for i in range(120):\n"
+                "    print(f'noise line {i}')\n"
+                "print('error TS2322: Type string is not assignable to number')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            cfg = json.loads((repo / ".claude" / "checks" / "config.json").read_text(encoding="utf-8"))
+            cfg["max_stop_rounds"] = 2
+            cfg["stop_checks"] = [{"name": "typecheck", "cmd": f"{sys.executable} {noisy_script}", "timeout_sec": 10, "extensions": [".py"]}]
+            (repo / ".claude" / "checks" / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+
+            app.write_text("x = 2\n", encoding="utf-8")
+            # Round 1 blocks with compressed output + raw log path
+            p1 = self._run_hook(repo, "stop", {"cwd": str(repo), "session_id": "stop-s1"})
+            o1 = json.loads(p1.stdout)
+            self.assertEqual(o1["decision"], "block")
+            self.assertIn("round 1/2", o1["reason"])
+            self.assertIn("error TS2322", o1["reason"])
+            self.assertIn("Full log:", o1["reason"])
+
+            # Round 2 blocks
+            p2 = self._run_hook(repo, "stop", {"cwd": str(repo), "session_id": "stop-s1", "stop_hook_active": True})
+            self.assertIn("round 2/2", json.loads(p2.stdout)["reason"])
+
+            # Round 3 allows stop (doom-loop cap reached)
+            p3 = self._run_hook(repo, "stop", {"cwd": str(repo), "session_id": "stop-s1", "stop_hook_active": True})
+            self.assertEqual(p3.stdout.strip(), "")
+
+    def test_compile_rules_audit_and_trap_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "lib").mkdir(parents=True)
+            for i in range(12):
+                (repo / "lib" / f"mod_{i}.ex").write_text(f"defmodule M{i} do\n  def f, do: :ok\nend\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+
+            cand_file = pathlib.Path(tmp) / "candidates.json"
+            cand_file.write_text(json.dumps({
+                "rules": [
+                    {
+                        "id": "no-io-inspect",
+                        "engine": "pattern",
+                        "paths": ["lib/**"],
+                        "pattern": r"IO\.inspect\(",
+                        "message": "Avoid IO.inspect in prod code.",
+                        "fix": "Use SafeLogger.debug/1.",
+                        "tests": {"must_match": ["IO.inspect(x)"], "must_not_match": ["SafeLogger.debug(x)"]},
+                    },
+                    {
+                        "id": "broken-fixture",
+                        "engine": "pattern",
+                        "paths": ["lib/**"],
+                        "pattern": r"foo_bar",
+                        "message": "Bad fixture.",
+                        "fix": "Fix it.",
+                        "tests": {"must_match": ["no_match_here"], "must_not_match": ["ok"]},
+                    },
+                    {
+                        "id": "noisy-def",
+                        "engine": "pattern",
+                        "paths": ["lib/**"],
+                        "pattern": r"\bdef\b",
+                        "message": "Too broad.",
+                        "fix": "Narrow it.",
+                        "tests": {"must_match": ["def foo"], "must_not_match": ["x = 1"]},
+                    },
+                ],
+                "traps": [
+                    {
+                        "title": "Deploy migrations before code",
+                        "paths": ["lib/**"],
+                        "keywords": ["migration", "deploy"],
+                        "rule": "Use expand/contract migrations.",
+                    }
+                ],
+            }), encoding="utf-8")
+
+            rc = repo_gym.main([
+                "compile-rules", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--candidates-file", str(cand_file), "--no-llm", "--no-verigate-apply", "--json",
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads((state_dir / "compile_rules_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["compiled_rules"], ["no-io-inspect"])
+            by_id = {e["id"]: e["status"] for e in rep["entries"]}
+            self.assertEqual(by_id["no-io-inspect"], "COMPILED")
+            self.assertEqual(by_id["broken-fixture"], "SELF_TEST_FAILED")
+            self.assertEqual(by_id["noisy-def"], "NOISY_RULE")
+            self.assertTrue(rep["traps"]["commands"])
+            self.assertIn("verigate trap add", rep["traps"]["commands"][0])
+
+            # audit-harness passes on valid compiled check + hook
+            repo_gym.main(["init-hooks", "--repo", str(repo)])
+            aud_ok = repo_gym.audit_harness(repo, state_dir, check_hooks=True)
+            self.assertTrue(aud_ok["passed"], f"Unexpected errors: {aud_ok['findings']}")
+
+            # Breaking a fixture fails audit-harness with CHECK_SELF_TEST_FAILED
+            pdoc = json.loads((repo / ".claude" / "checks" / "patterns.json").read_text(encoding="utf-8"))
+            pdoc["rules"][0]["tests"]["must_match"] = ["will_not_match"]
+            (repo / ".claude" / "checks" / "patterns.json").write_text(json.dumps(pdoc), encoding="utf-8")
+            aud_bad = repo_gym.audit_harness(repo, state_dir, check_hooks=True)
+            codes = {f["code"] for f in aud_bad["findings"]}
+            self.assertIn("CHECK_SELF_TEST_FAILED", codes)
+
+    def test_guide_structural_neighbors_and_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "lib").mkdir(parents=True)
+            (repo / "src").mkdir(parents=True)
+            (repo / ".claude" / "rules").mkdir(parents=True)
+            (repo / "lib" / "billing.ex").write_text("defmodule App.Billing do\n  def charge, do: :ok\nend\n", encoding="utf-8")
+            (repo / "lib" / "checkout.ex").write_text("defmodule App.Checkout do\n  alias App.Billing\n  def run, do: Billing.charge()\nend\n", encoding="utf-8")
+            (repo / "src" / "helper.ts").write_text("export const fmt = () => 'ok';\n", encoding="utf-8")
+            (repo / "src" / "page.ts").write_text("import { fmt } from './helper';\nexport const p = fmt();\n", encoding="utf-8")
+            (repo / "CLAUDE.md").write_text("line\n" * 120, encoding="utf-8")
+            (repo / ".claude" / "rules" / "old.md").write_text("---\npaths:\n  - \"lib/**\"\n---\nOld rule\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+
+            guide_ex = repo_gym.build_navigation_guide(repo, state_dir, seed_files=["lib/billing.ex"])
+            self.assertIn("lib/checkout.ex", [c["file"] for c in guide_ex["structural_callers"]])
+            guide_ts = repo_gym.build_navigation_guide(repo, state_dir, seed_files=["src/helper.ts"])
+            self.assertIn("src/page.ts", [c["file"] for c in guide_ts["structural_callers"]])
+
+            # Write fake probe report marking old.md PRUNE_REDUNDANT
+            (state_dir / "probe").mkdir(parents=True, exist_ok=True)
+            (state_dir / "probe" / "report.json").write_text(json.dumps({
+                "rules": [{"rule": ".claude/rules/old.md", "verdict": "PRUNE_REDUNDANT"}]
+            }), encoding="utf-8")
+            pr_dry = repo_gym.run_prune(repo, state_dir, max_root_lines=100, apply_changes=False)
+            self.assertEqual(len(pr_dry["bloated_roots"]), 1)
+            self.assertTrue((repo / ".claude" / "rules" / "old.md").is_file())
+            pr_app = repo_gym.run_prune(repo, state_dir, max_root_lines=100, apply_changes=True)
+            self.assertEqual(pr_app["removed"], [".claude/rules/old.md"])
+            self.assertFalse((repo / ".claude" / "rules" / "old.md").is_file())
+
+    def test_eval_hook_telemetry_and_no_diff_leakage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "src").mkdir(parents=True)
+            (repo / "tests").mkdir(parents=True)
+            (repo / "src" / "app.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\n"
+                "class T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(val(), 1)\n",
+                encoding="utf-8",
+            )
+            _git(repo, "init")
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+            (repo / "src" / "app.py").write_text("def val():\n    return 7\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\n"
+                "class T(unittest.TestCase):\n    def test_v(self):\n        self.assertEqual(val(), 7)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "fix val to 7", "2026-01-05T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            repo_gym.main(["mine", "--repo", str(repo), "--state-dir", str(state_dir), "--source", "git", "--holdout-count", "1"])
+            repo_gym.main(["init-hooks", "--repo", str(repo)])
+
+            mock_cli = pathlib.Path(tmp) / "mock_hook_cli.py"
+            mock_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "sys.stdin.read()\n"
+                "pathlib.Path('src/app.py').write_text('def val():\\n    return 7\\n')\n"
+                "hlog = os.environ.get('REPO_GYM_HOOK_LOG')\n"
+                "if hlog and pathlib.Path('.claude/hooks/repo_gym_hook.py').exists():\n"
+                "    with open(hlog, 'a', encoding='utf-8') as fh:\n"
+                "        fh.write(json.dumps({'event':'PostToolUse','blocked':True,'rule_ids':['no-io-inspect'],'duration_ms':12.5}) + '\\n')\n"
+                "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Edit','input':{'file_path':'src/app.py'}}]}}))\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':'ok'}))\n",
+                encoding="utf-8",
+            )
+            mock_cli.chmod(0o755)
+
+            repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest {{test_files}}",
+                "--claude-cmd", str(mock_cli),
+                "--limit", "1", "--trials", "1", "--json",
+            ])
+            rep = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["hook_telemetry"]["total_fired"], 1)
+            self.assertEqual(rep["hook_telemetry"]["total_blocked"], 1)
+            self.assertEqual(rep["hook_telemetry"]["rules_triggered"]["no-io-inspect"], 1)
+            self.assertIn("Hook telemetry", repo_gym.render_scorecard_markdown(rep))
+            # Verify .claude/settings.json, hooks, checks did NOT leak into saved diffs
+            diff_files = list(pathlib.Path(rep["diffs_dir"]).glob("*.patch"))
+            self.assertTrue(diff_files)
+            for df in diff_files:
+                dtxt = df.read_text(encoding="utf-8")
+                self.assertNotIn(".claude/settings.json", dtxt)
+                self.assertNotIn(".claude/hooks/", dtxt)
+                self.assertNotIn(".claude/checks/", dtxt)
 
 
 if __name__ == "__main__":

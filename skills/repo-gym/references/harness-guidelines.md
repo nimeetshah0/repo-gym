@@ -1,13 +1,15 @@
 # Harness Authoring Guidelines
 
-A bloated or generic `CLAUDE.md` **reduces** coding agent accuracy by crowding out task context and distracting the model with facts it can read directly from the repo. Every line in the harness must earn its tokens.
+A bloated or generic `CLAUDE.md` **reduces** coding agent accuracy by crowding out task context and distracting the model with facts it can read directly from the repo. Prefer **executable checks and hooks** (zero prompt token tax, fires only on violation) over Markdown prose.
 
-## The 3-Layer Budget
+## The Prose-to-Sensor Budget
 
 | Layer | Loaded When | Target Budget | Put Here |
 | :--- | :--- | :--- | :--- |
-| `CLAUDE.md` | Every session | ≤ 120 lines (hard cap 150) | Verified test/build/lint commands, 1-paragraph architecture map, repo-wide invariants. |
-| `.claude/rules/*.md` | Only when matching `paths:` | 15–50 lines per file | Subsystem-specific review lessons, co-change contracts, edge-case traps. |
+| `.claude/checks/` + `.claude/hooks/` | Only on edit/stop violation | `<2s` PostToolUse, `0` prompt tokens | Enforceable anti-patterns, PII/log guards, suppression blocks, fast `tsgo`/`mix compile` Stop checks. |
+| `verigate trap` (`.verigate/traps.md`) | Only on matching triage/paths | 1–2 lines per trap | Non-lintable architectural traps, deploy order, cross-repo contracts. |
+| `CLAUDE.md` | Every session | ≤ 100 lines (hard cap 150) | Verified test/build/lint commands and a 1-paragraph architecture map. |
+| `.claude/rules/*.md` | Only when matching `paths:` | 15–30 lines per file | Fallback for non-lintable subsystem invariants when `verigate` is absent. |
 | `.claude/skills/*/SKILL.md` | Only when triggered | 30–100 lines per skill | Repeatable multi-step workflows (migrations, codegen, adding a new endpoint/plugin). |
 
 ## What Earns a Line vs. What Gets Cut
