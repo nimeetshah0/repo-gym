@@ -11,11 +11,13 @@ import difflib
 import fnmatch
 import hashlib
 import io
+import itertools
 import json
 import math
 import os
 import pathlib
 import queue
+import random
 import re
 import shlex
 import shutil
@@ -28,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 _GIT_WORKTREE_LOCK = threading.Lock()
 
@@ -39,11 +41,32 @@ SOURCE_CODE_EXTS = {
 }
 
 IGNORED_SYMBOL_NAMES = frozenset({
-    "Enum", "Map", "List", "String", "Keyword", "Kernel", "IO", "File", "Path",
-    "Repo", "Ecto", "Logger", "Task", "Agent", "GenServer", "Oban", "JSON",
-    "Math", "Object", "Array", "Promise", "Date", "Number", "RegExp",
-    "console", "process", "window", "document", "os", "sys", "json", "re",
-    "math", "time", "datetime", "pathlib", "typing", "unittest", "pytest",
+    # Elixir / Erlang / Phoenix / Ecto / Oban & common Hex libs
+    "Enum", "Map", "MapSet", "List", "String", "Keyword", "Kernel", "IO", "File", "Path",
+    "Repo", "Ecto", "Ecto.Changeset", "Ecto.Query", "Ecto.Multi", "Logger", "Task", "Agent",
+    "GenServer", "Oban", "DateTime", "NaiveDateTime", "Date", "Time", "Calendar", "Decimal",
+    "URI", "Regex", "Stream", "Tuple", "Range", "Integer", "Float", "Atom", "Bitwise",
+    "Base", "Code", "Module", "System", "Process", "Supervisor", "DynamicSupervisor",
+    "Registry", "Application", "Config", "Mix", "ExUnit", "Inspect", "Protocol", "Access",
+    "Collectable", "Enumerable", "Function", "OptionParser", "Record", "Exception", "Plug",
+    "Phoenix", "LiveView", "Changeset", "Query", "Multi", "Absinthe", "Telemetry", "Jason",
+    "Tesla", "Req", "Finch", "Mint", "Timex", "Cachex", "Swoosh", "Gettext",
+    # JavaScript / TypeScript / Node / React
+    "JSON", "Math", "Object", "Array", "Promise", "Number", "RegExp", "URL", "URLSearchParams",
+    "Intl", "Buffer", "Error", "TypeError", "RangeError", "Set", "WeakMap", "WeakSet",
+    "Symbol", "BigInt", "Reflect", "Proxy", "Response", "Request", "Headers",
+    "AbortController", "AbortSignal", "FormData", "Blob", "console", "process", "window",
+    "document", "crypto", "fs", "http", "https", "net", "url", "util", "stream", "events",
+    "child_process", "React", "NextResponse", "NextRequest", "Prisma", "Zod", "vitest",
+    "jest", "fetch", "setTimeout", "clearTimeout", "setInterval",
+    # Python stdlib & common CLI tools
+    "os", "sys", "json", "re", "math", "time", "datetime", "pathlib", "typing", "unittest",
+    "pytest", "asyncio", "collections", "contextlib", "copy", "csv", "dataclasses", "decimal",
+    "enum", "functools", "glob", "hashlib", "heapq", "importlib", "inspect", "io",
+    "itertools", "logging", "multiprocessing", "operator", "pickle", "platform", "queue",
+    "random", "secrets", "shlex", "shutil", "signal", "socket", "sqlite3", "ssl",
+    "statistics", "string", "struct", "subprocess", "tempfile", "textwrap", "threading",
+    "traceback", "types", "urllib", "uuid", "warnings", "weakref", "zipfile",
     "git", "npm", "npx", "mix", "cargo", "go", "python", "python3", "node",
     "claude", "repo-gym", "verigate", "perf-gym", "describe", "it", "test",
     "expect", "assert", "print", "len", "str", "int", "float", "bool", "dict",
@@ -456,11 +479,41 @@ def subsystem_for_path(rel_path: str) -> str:
     return "/".join(parts[:2])
 
 
-def sanitize_prompt(title: str, body: str) -> str:
+_POST_HOC_HEADING_RE = re.compile(
+    r"^(?:#{1,4}\s*|\*\*)?(?:changes(?:\s+made)?|what\s+changed|implementation(?:\s+details)?|"
+    r"how(?:\s+it\s+works|\s+this\s+works)?|files?\s+changed|testing(?:\s+done)?|test\s+plan|"
+    r"verification|checklist|screenshots?|solution|approach|summary\s+of\s+changes)\b",
+    re.IGNORECASE,
+)
+
+_QUOTED_LITERAL_RE = re.compile(r'"([^"\\\n]{22,200})"|\'([^\'\\\n]{22,200})\'')
+_TEST_DECL_LINE_RE = re.compile(r'^\s*(?:test|it|describe|context|def\s+test_|#|//|--|\*)')
+_SQL_LITERAL_RE = re.compile(r'\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b', re.IGNORECASE)
+
+
+def sanitize_prompt(title: str, body: str, style: str = "pr") -> str:
     """Build a clean task prompt from PR/commit title & body without leaking diffs or SHAs."""
     text = (body or "").strip()
-    # Remove fenced diff/patch blocks
-    text = FENCED_BLOCK_RE.sub("[diff block omitted]", text)
+    if style == "ticket":
+        # Strip all fenced blocks and post-hoc implementation/testing sections
+        text = FENCED_BLOCK_RE.sub("", text)
+        kept_lines: List[str] = []
+        skip_section = False
+        for line in text.splitlines():
+            stripped = line.strip()
+            is_heading = bool(re.match(r"^#{1,4}\s+", stripped) or (stripped.startswith("**") and stripped.endswith("**") and len(stripped) < 60))
+            if is_heading:
+                if _POST_HOC_HEADING_RE.match(stripped):
+                    skip_section = True
+                    continue
+                skip_section = False
+            if skip_section:
+                continue
+            kept_lines.append(line)
+        text = "\n".join(kept_lines).strip()
+    else:
+        # Remove fenced diff/patch blocks
+        text = FENCED_BLOCK_RE.sub("[diff block omitted]", text)
 
     # Strip raw patch sections line by line
     cleaned_lines: List[str] = []
@@ -488,8 +541,9 @@ def sanitize_prompt(title: str, body: str) -> str:
 
     clean_title = (title or "").strip()
     clean_title = re.sub(r"\s*\(#\d+\)\s*$", "", clean_title).strip()
-    if len(cleaned_body) > 3000:
-        cleaned_body = cleaned_body[:3000].rstrip() + "\n...(truncated)"
+    max_body = 1000 if style == "ticket" else 3000
+    if len(cleaned_body) > max_body:
+        cleaned_body = cleaned_body[:max_body].rstrip() + "\n...(truncated)"
 
     parts = [f"Task: {clean_title}"]
     if cleaned_body:
@@ -501,6 +555,44 @@ def sanitize_prompt(title: str, body: str) -> str:
         "Do not weaken or skip existing tests."
     )
     return "\n".join(parts)
+
+
+def detect_unmentioned_test_literals(
+    patch_text: str,
+    prompt_text: str,
+    base_prod_text: str = "",
+) -> List[str]:
+    """Find long exact prose literals asserted in a test patch but missing from prompt & base code."""
+    prompt_low = (prompt_text or "").lower()
+    base_low = (base_prod_text or "").lower()
+    found: List[str] = []
+    seen: Set[str] = set()
+    for line in (patch_text or "").splitlines():
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        code_ln = line[1:]
+        if _TEST_DECL_LINE_RE.match(code_ln):
+            continue
+        for m in _QUOTED_LITERAL_RE.finditer(code_ln):
+            lit = (m.group(1) or m.group(2) or "").strip()
+            if lit.count(" ") < 2:
+                continue
+            if not re.search(r"[a-zA-Z]{3,}", lit):
+                continue
+            if "://" in lit or _SQL_LITERAL_RE.search(lit):
+                continue
+            if "/" in lit and " " not in lit:
+                continue
+            low = lit.lower()
+            if low in seen:
+                continue
+            if low in prompt_low or (base_low and low in base_low):
+                continue
+            seen.add(low)
+            found.append(lit)
+            if len(found) >= 10:
+                return found
+    return found
 
 
 def extract_word_ngrams(text: str, n: int = 5) -> Set[str]:
@@ -789,8 +881,44 @@ def _turn_metric(entry: Dict[str, Any]) -> Optional[float]:
     return float(val) if val is not None else None
 
 
+def paired_task_permutation_p(task_deltas: Sequence[float], seed: int = 42) -> float:
+    """Two-sided paired sign-flip permutation p-value clustered at the task level."""
+    nz = [float(d) for d in task_deltas if abs(float(d)) > 1e-9]
+    n = len(nz)
+    if n == 0:
+        return 1.0
+    obs = abs(sum(nz))
+    if n <= 14:
+        total = 1 << n
+        extreme = 0
+        for signs in itertools.product((-1.0, 1.0), repeat=n):
+            val = abs(sum(d * s for d, s in zip(nz, signs)))
+            if val >= obs - 1e-12:
+                extreme += 1
+        return round(extreme / float(total), 4)
+    rng = random.Random(seed)
+    flips = 5000
+    extreme = 0
+    for _ in range(flips):
+        val = abs(sum(d if rng.random() < 0.5 else -d for d in nz))
+        if val >= obs - 1e-12:
+            extreme += 1
+    return round((extreme + 1) / float(flips + 1), 4)
+
+
+def _format_delta_pct(reduction_pct: Optional[float], kind: str = "count") -> str:
+    if reduction_pct is None:
+        return "n/a"
+    val = float(reduction_pct)
+    if abs(val) < 0.05:
+        return "0.0% (no change)"
+    if kind == "duration":
+        return f"{val:.1f}% faster" if val > 0 else f"{abs(val):.1f}% slower"
+    return f"{val:.1f}% fewer" if val > 0 else f"{abs(val):.1f}% more"
+
+
 def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    """Compute paired A/B scorecard with uncertainty and honest verdicts."""
+    """Compute paired A/B scorecard with task-level cluster stats and honest verdicts."""
     validated_count = len(results)
     baseline_task_passed = 0
     treated_task_passed = 0
@@ -802,6 +930,15 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     regressed_trials = 0
     both_pass_trials = 0
     both_fail_trials = 0
+
+    task_b_rates: List[float] = []
+    task_t_rates: List[float] = []
+    task_deltas: List[float] = []
+    tasks_improved = 0
+    tasks_regressed = 0
+    tasks_tied = 0
+    always_pass_tasks = 0
+    always_fail_tasks = 0
 
     b_turns: List[float] = []
     t_turns: List[float] = []
@@ -858,6 +995,25 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
 
         if b_trials and t_trials:
             pair_count = min(len(b_trials), len(t_trials))
+            b_p = sum(1 for i in range(pair_count) if bool(b_trials[i].get("passed")))
+            t_p = sum(1 for i in range(pair_count) if bool(t_trials[i].get("passed")))
+            b_rate = b_p / float(pair_count)
+            t_rate = t_p / float(pair_count)
+            delta = t_rate - b_rate
+            task_b_rates.append(b_rate)
+            task_t_rates.append(t_rate)
+            task_deltas.append(delta)
+            if b_rate == 1.0 and t_rate == 1.0:
+                always_pass_tasks += 1
+            elif b_rate == 0.0 and t_rate == 0.0:
+                always_fail_tasks += 1
+            if delta > 1e-9:
+                tasks_improved += 1
+            elif delta < -1e-9:
+                tasks_regressed += 1
+            else:
+                tasks_tied += 1
+
             for i in range(pair_count):
                 total_paired_trials += 1
                 bp = bool(b_trials[i].get("passed"))
@@ -895,6 +1051,11 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         dur_reduction_pct = round(((mean_b_dur - mean_t_dur) / mean_b_dur) * 100.0, 1)
 
     p_val = exact_mcnemar_p(fixed_trials, regressed_trials)
+    task_perm_p = paired_task_permutation_p(task_deltas)
+    mean_b_task_rate = round(statistics.fmean(task_b_rates), 3) if task_b_rates else 0.0
+    mean_t_task_rate = round(statistics.fmean(task_t_rates), 3) if task_t_rates else 0.0
+    mean_delta = (mean_t_task_rate - mean_b_task_rate) if task_deltas else 0.0
+    discriminating_tasks = max(0, len(task_deltas) - always_pass_tasks - always_fail_tasks)
     b_ci = list(wilson_ci(baseline_trial_passes, total_paired_trials))
     t_ci = list(wilson_ci(treated_trial_passes, total_paired_trials))
 
@@ -909,23 +1070,22 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             notes.append("Single-arm run; no paired baseline vs. treated observations.")
         else:
             notes.append("Both baseline and treated passed 0 paired trials; raise --max-turns or check task difficulty/setup.")
-    elif treated_trial_passes < baseline_trial_passes or (regressed_trials > 0 and treated_trial_passes <= baseline_trial_passes):
+    elif mean_delta > 1e-9 and task_perm_p <= 0.10 and tasks_regressed == 0 and tasks_improved >= 2:
+        verdict = "IMPROVED"
+        notes.append(f"Consistent task-level gain across {tasks_improved} improved task(s) (task permutation p={task_perm_p}).")
+    elif mean_delta < -1e-9 and task_perm_p <= 0.10 and tasks_improved == 0 and tasks_regressed >= 2:
         verdict = "REGRESSED"
-        notes.append(f"Harness regressed {regressed_trials} paired trial(s) (baseline {baseline_trial_passes}/{total_paired_trials} -> treated {treated_trial_passes}/{total_paired_trials}, p={p_val}).")
-    elif treated_trial_passes > baseline_trial_passes:
-        if regressed_trials == 0 and p_val <= 0.10:
-            verdict = "IMPROVED"
-            notes.append(f"Consistent gain with exact McNemar p={p_val} across {total_paired_trials} paired trial(s).")
-        else:
-            verdict = "TENTATIVE_IMPROVEMENT"
-            notes.append(
-                f"Low statistical confidence (fixed={fixed_trials}, regressed={regressed_trials}, exact McNemar p={p_val}). "
-                "Re-run with --trials 3 or more holdout tasks before claiming a robust gain."
-            )
+        notes.append(f"Consistent task-level regression across {tasks_regressed} task(s) (task permutation p={task_perm_p}).")
+    elif mean_delta > 1e-9:
+        verdict = "TENTATIVE_IMPROVEMENT"
+        notes.append(
+            f"Positive delta ({tasks_improved} task(s) improved, {tasks_regressed} regressed), but not statistically significant "
+            f"(task permutation p={task_perm_p}, {discriminating_tasks}/{len(task_deltas)} discriminating task(s))."
+        )
     elif (
-        treated_trial_passes == baseline_trial_passes
+        abs(mean_delta) <= 1e-9
         and treated_trial_passes > 0
-        and regressed_trials == 0
+        and tasks_regressed == 0
         and not dur_regressed
         and (
             (turns_reduction_pct is not None and turns_reduction_pct >= 15.0)
@@ -934,19 +1094,27 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         )
     ):
         verdict = "IMPROVED_EFFICIENCY"
-        if total_paired_trials < 10:
-            notes.append(f"Equal pass rate with efficiency gain, but small sample ({total_paired_trials} paired trial(s)).")
+        if len(task_deltas) < 5:
+            notes.append(f"Equal pass rate with efficiency gain, but small task sample ({len(task_deltas)} task(s)).")
         else:
             notes.append("Equal pass rate with meaningful reduction in turns, tool calls, or duration.")
     else:
-        verdict = "NEUTRAL"
-        if dur_regressed and (
+        verdict = "NO_DETECTABLE_DIFFERENCE"
+        if mean_delta < -1e-9:
+            notes.append(
+                f"Small/noisy dip ({baseline_trial_passes}/{total_paired_trials} -> {treated_trial_passes}/{total_paired_trials}, "
+                f"task permutation p={task_perm_p}); not enough evidence to call REGRESSED."
+            )
+        elif dur_regressed and (
             (turns_reduction_pct is not None and turns_reduction_pct >= 15.0)
             or (tool_calls_reduction_pct is not None and tool_calls_reduction_pct >= 15.0)
         ):
             notes.append("Fewer turns/tool calls did not count as IMPROVED_EFFICIENCY because duration got >5% slower.")
         else:
-            notes.append("No statistically meaningful pass-rate or efficiency change detected.")
+            notes.append(
+                f"No detectable pass-rate or efficiency difference ({discriminating_tasks}/{len(task_deltas)} discriminating task(s), "
+                f"task permutation p={task_perm_p})."
+            )
 
     return {
         "verdict": verdict,
@@ -961,6 +1129,15 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "regressed_by_harness": regressed_trials,
         "both_pass": both_pass_trials,
         "both_fail": both_fail_trials,
+        "tasks_improved": tasks_improved,
+        "tasks_regressed": tasks_regressed,
+        "tasks_tied": tasks_tied,
+        "always_pass_tasks": always_pass_tasks,
+        "always_fail_tasks": always_fail_tasks,
+        "discriminating_tasks": discriminating_tasks,
+        "mean_baseline_task_pass_rate": mean_b_task_rate,
+        "mean_treated_task_pass_rate": mean_t_task_rate,
+        "task_permutation_p": task_perm_p,
         "mcnemar_p": p_val,
         "baseline_ci_95": b_ci,
         "treated_ci_95": t_ci,
@@ -1016,7 +1193,15 @@ def detect_tooling_hints(repo: pathlib.Path) -> Dict[str, Any]:
     if (repo / "Makefile").is_file():
         test_hints.append("make test")
 
-    return {"languages": languages, "test_hints": test_hints}
+    has_test_db_risk = (
+        (repo / "mix.exs").is_file()
+        or (repo / "prisma" / "schema.prisma").is_file()
+        or (repo / "alembic.ini").is_file()
+        or (repo / "db" / "schema.rb").is_file()
+        or (repo / "manage.py").is_file()
+        or any(repo.glob("drizzle.config.*"))
+    )
+    return {"languages": languages, "test_hints": test_hints, "has_test_db_risk": has_test_db_risk}
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
@@ -1194,6 +1379,63 @@ def cmd_rollback(args: argparse.Namespace) -> int:
 # Subcommand: mine
 # ---------------------------------------------------------------------------
 
+def _fetch_merged_pr_numbers_graphql(
+    repo: pathlib.Path,
+    owner: str,
+    name: str,
+    limit: int,
+    since_date: Optional[str] = None,
+) -> Tuple[List[int], bool]:
+    """Cursor-paginate merged PR numbers via GraphQL (avoids GitHub Search's 1,000-result cap)."""
+    numbers: List[int] = []
+    seen: Set[int] = set()
+    cursor: Optional[str] = None
+    truncated_by_limit = False
+
+    while len(numbers) < limit:
+        after_arg = f", after: {json.dumps(cursor)}" if cursor else ""
+        query = (
+            f"query {{ repository(owner: {json.dumps(owner)}, name: {json.dumps(name)}) {{"
+            f" pullRequests(states: MERGED, first: 100, orderBy: {{field: UPDATED_AT, direction: DESC}}{after_arg}) {{"
+            " pageInfo { hasNextPage endCursor }"
+            " nodes { number mergedAt updatedAt }"
+            " } } }"
+        )
+        gql_proc = run_cmd(["gh", "api", "graphql", "-f", f"query={query}"], cwd=repo, timeout=90)
+        if gql_proc.returncode != 0:
+            raise RepoGymError(f"gh api graphql pagination failed: {gql_proc.stderr.strip()}", code="GH_FAILED")
+        pr_conn = ((json.loads(gql_proc.stdout).get("data") or {}).get("repository") or {}).get("pullRequests") or {}
+        nodes = pr_conn.get("nodes") or []
+        if not nodes:
+            break
+        all_older = True
+        for node in nodes:
+            if not node or "number" not in node:
+                continue
+            num = int(node["number"])
+            merged_at = str(node.get("mergedAt") or "")
+            updated_at = str(node.get("updatedAt") or merged_at)
+            if since_date and updated_at[:10] >= since_date:
+                all_older = False
+            elif not since_date:
+                all_older = False
+            if since_date and merged_at and merged_at[:10] < since_date:
+                continue
+            if num not in seen:
+                seen.add(num)
+                numbers.append(num)
+                if len(numbers) >= limit:
+                    truncated_by_limit = True
+                    break
+        page_info = pr_conn.get("pageInfo") or {}
+        if not page_info.get("hasNextPage") or (since_date and all_older):
+            break
+        cursor = page_info.get("endCursor")
+        if not cursor:
+            break
+    return numbers, truncated_by_limit
+
+
 def _mine_github_prs(
     repo: pathlib.Path,
     owner: str,
@@ -1201,14 +1443,20 @@ def _mine_github_prs(
     limit: int,
     since_date: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    list_args = ["gh", "pr", "list", "--state", "merged", "--limit", str(limit), "--json", "number"]
-    if since_date:
-        list_args.extend(["--search", f"merged:>={since_date}"])
-    list_proc = run_cmd(list_args, cwd=repo, timeout=90)
-    if list_proc.returncode != 0:
-        raise RepoGymError(f"gh pr list failed: {list_proc.stderr.strip()}", code="GH_FAILED")
-
-    numbers = [int(row["number"]) for row in json.loads(list_proc.stdout or "[]") if "number" in row]
+    if since_date or limit > 500:
+        numbers, truncated = _fetch_merged_pr_numbers_graphql(repo, owner, name, limit=limit, since_date=since_date)
+        if truncated and since_date:
+            sys.stderr.write(
+                f"warning: reached --limit {limit} while paginating merged PRs since {since_date}; "
+                "pass a higher --limit to mine all matching PRs.\n"
+            )
+            sys.stderr.flush()
+    else:
+        list_args = ["gh", "pr", "list", "--state", "merged", "--limit", str(limit), "--json", "number"]
+        list_proc = run_cmd(list_args, cwd=repo, timeout=90)
+        if list_proc.returncode != 0:
+            raise RepoGymError(f"gh pr list failed: {list_proc.stderr.strip()}", code="GH_FAILED")
+        numbers = [int(row["number"]) for row in json.loads(list_proc.stdout or "[]") if "number" in row]
     if not numbers:
         return []
 
@@ -2026,6 +2274,14 @@ def cmd_mine(args: argparse.Namespace) -> int:
         leak_ngrams = sorted(extract_word_ngrams(leak_text, n=5))[:200]
 
         exist_at_base = {tf: git_file_exists_at(repo, base, tf) for tf in test_files}
+        pr_prompt = sanitize_prompt(item.get("title", ""), item.get("body", ""), style="pr")
+        ticket_prompt = sanitize_prompt(item.get("title", ""), item.get("body", ""), style="ticket")
+        base_prod_chunks: List[str] = []
+        for pf in prod_files[:10]:
+            bp = run_cmd(["git", "show", f"{base}:{pf}"], cwd=repo)
+            if bp.returncode == 0 and bp.stdout:
+                base_prod_chunks.append(bp.stdout[:20000])
+        underspec = detect_unmentioned_test_literals(patch_text, pr_prompt, "\n".join(base_prod_chunks))
 
         sealed_tasks.append({
             "id": item_id,
@@ -2034,7 +2290,9 @@ def cmd_mine(args: argparse.Namespace) -> int:
             "timestamp": item.get("timestamp", ""),
             "base_commit": base,
             "head_commit": head,
-            "prompt": sanitize_prompt(item.get("title", ""), item.get("body", "")),
+            "prompt": pr_prompt,
+            "ticket_prompt": ticket_prompt,
+            "underspecified_literals": underspec,
             "prod_files": prod_files,
             "test_files": test_files,
             "test_files_exist_at_base": exist_at_base,
@@ -2181,13 +2439,15 @@ _PY_CLS_RE = re.compile(r"^\s*class\s+([A-Za-z_]\w*)\b")
 _JS_FN_RE = re.compile(r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$]\w*)\b")
 _JS_TYPE_RE = re.compile(r"^\s*(?:export\s+)?(?:class|interface|type)\s+([A-Za-z_$]\w*)\b")
 _JS_VAR_RE = re.compile(r"^\s*(?:export\s+)?(?:const|let|var)\s+([A-Za-z_$]\w*)\s*=")
-_EX_MOD_RE = re.compile(r"^\s*defmodule\s+([A-Za-z0-9_.]+)\b")
-_EX_DEF_RE = re.compile(r"^\s*def(?:p|macro|macrop|guard|guardp)?\s+([a-z_][A-Za-z0-9_]*[!?]?)\b")
+_EX_MOD_RE = re.compile(r"^\s*(?:defmodule|defprotocol)\s+([A-Za-z0-9_.]+)\b")
+_EX_DEF_RE = re.compile(r"^\s*def(?:p|macro|macrop|guard|guardp|delegate)?\s+([a-z_][A-Za-z0-9_]*[!?]?)(?=$|\s|\(|/|,)")
+_JS_METHOD_RE = re.compile(r"^\s*(?:(?:public|private|protected|static|async|readonly|override)\s+)*([A-Za-z_$]\w*)\s*(?:<[^>{}()]*>)?\s*\(")
+_JS_METHOD_SKIP = frozenset({"if", "for", "while", "switch", "catch", "return", "constructor", "super", "function", "typeof", "delete", "throw", "await"})
 _GO_FN_RE = re.compile(r"^\s*func\s+(?:\([^)]*\)\s*)?([A-Za-z_]\w*)\b")
 _GO_TYPE_RE = re.compile(r"^\s*type\s+([A-Za-z_]\w*)\b")
 _RS_FN_RE = re.compile(r"^\s*(?:pub\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)\b")
 _RS_TYPE_RE = re.compile(r"^\s*(?:pub\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)\b")
-_RB_DEF_RE = re.compile(r"^\s*(?:def|class|module)\s+(?:self\.)?([A-Za-z_]\w*[!?]?)\b")
+_RB_DEF_RE = re.compile(r"^\s*(?:def|class|module)\s+(?:self\.)?([A-Za-z_]\w*[!?]?)(?=$|\s|\(|;)")
 
 _INLINE_CODE_RE = re.compile(r"`([^`\n]{2,180})`")
 _LINE_SUFFIX_RE = re.compile(r":\d+(?:-\d+)?$")
@@ -2199,15 +2459,17 @@ _DOTTED_MOD_REF_RE = re.compile(r"^([A-Z][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]
 def build_head_symbol_index(
     repo: pathlib.Path,
     tracked: Sequence[str],
-    max_files: int = 2000,
+    max_files: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Index defined symbols and modules from tracked source files at HEAD."""
     symbols: Set[str] = set()
     modules: Set[str] = set()
     by_file: Dict[str, Set[str]] = {}
     scanned = 0
+    truncated = False
     for rel in tracked:
-        if scanned >= max_files:
+        if max_files is not None and scanned >= max_files:
+            truncated = True
             break
         ext = pathlib.Path(rel).suffix.lower()
         if ext not in SOURCE_CODE_EXTS:
@@ -2237,6 +2499,10 @@ def build_head_symbol_index(
                     file_syms.add(name)
                     if _JS_TYPE_RE.match(line):
                         modules.add(name)
+                else:
+                    mm_js = _JS_METHOD_RE.match(line)
+                    if mm_js and mm_js.group(1) not in _JS_METHOD_SKIP:
+                        file_syms.add(mm_js.group(1))
             elif ext in (".ex", ".exs"):
                 mm = _EX_MOD_RE.match(line)
                 if mm:
@@ -2273,7 +2539,7 @@ def build_head_symbol_index(
         if file_syms:
             by_file[rel] = file_syms
             symbols.update(file_syms)
-    return {"symbols": symbols, "modules": modules, "by_file": by_file}
+    return {"symbols": symbols, "modules": modules, "by_file": by_file, "truncated": truncated}
 
 
 def extract_harness_code_refs(markdown_text: str) -> Tuple[List[str], List[str]]:
@@ -2315,7 +2581,8 @@ def extract_harness_code_refs(markdown_text: str) -> Tuple[List[str], List[str]]
         if not sym:
             continue
         root_tok = sym.split(".")[0]
-        if sym in IGNORED_SYMBOL_NAMES or root_tok in IGNORED_SYMBOL_NAMES:
+        full_prefix = ".".join(sym.split(".")[:2]) if "." in sym else ""
+        if sym in IGNORED_SYMBOL_NAMES or root_tok in IGNORED_SYMBOL_NAMES or (full_prefix and full_prefix in IGNORED_SYMBOL_NAMES):
             continue
         if sym.startswith(("test_", "_")) or len(sym) < 3:
             continue
@@ -2508,7 +2775,9 @@ def audit_harness(
         all_mods: Set[str] = sym_index["modules"]
         all_syms_list: List[str] = sorted(all_syms)
         tracked_set = set(tracked)
-        stale_sev = "ERROR" if strict_symbols else "WARN"
+        stale_sev = "WARN" if sym_index.get("truncated") else ("ERROR" if strict_symbols else "WARN")
+        if sym_index.get("truncated"):
+            add("WARN", "SYMBOL_INDEX_TRUNCATED", ".", "Symbol index hit file limit; downgrading stale symbol refs to WARN.")
         for rel, raw in files.items():
             if not check_all and rel in unchanged_files:
                 continue
@@ -2885,6 +3154,37 @@ def _run_preflight_task(
     return "VALID", ""
 
 
+def _capture_sandbox_diff(wt_path: pathlib.Path, overlaid: Set[str]) -> str:
+    """Capture tracked + untracked non-harness changes made by the agent."""
+    diff_proc = run_cmd(
+        [
+            "git", "diff", "--binary", "--", ".",
+            ":!CLAUDE.md", ":!AGENTS.md", f":!{HARNESS_RULE_GLOB}", f":!{HARNESS_SKILL_GLOB}",
+        ],
+        cwd=wt_path,
+    )
+    parts: List[str] = [diff_proc.stdout] if diff_proc.stdout.strip() else []
+    st_proc = run_cmd(["git", "ls-files", "--others", "--exclude-standard"], cwd=wt_path)
+    for rel in st_proc.stdout.splitlines():
+        rel_n = rel.strip().replace("\\", "/")
+        if not rel_n or rel_n in overlaid or is_harness_path(rel_n):
+            continue
+        p = wt_path / rel_n
+        if not p.is_file():
+            continue
+        try:
+            raw = p.read_bytes()
+        except OSError:
+            continue
+        if b"\x00" in raw[:4096]:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        udiff = "".join(difflib.unified_diff([], text.splitlines(keepends=True), fromfile="/dev/null", tofile=f"b/{rel_n}"))
+        if udiff:
+            parts.append(f"diff --git a/{rel_n} b/{rel_n}\nnew file mode 100644\n{udiff}")
+    return "\n".join(parts)
+
+
 def _run_single_trial(
     repo: pathlib.Path,
     wt_path: pathlib.Path,
@@ -2910,6 +3210,8 @@ def _run_single_trial(
     keep_worktrees: bool,
     worker_id: int = 1,
     workers_total: int = 1,
+    prompt_style: str = "pr",
+    diffs_dir: Optional[pathlib.Path] = None,
 ) -> Dict[str, Any]:
     start = time.monotonic()
     test_cmd = _format_test_cmd(test_cmd_tmpl, task["test_files"])
@@ -2979,8 +3281,9 @@ def _run_single_trial(
         agent_stdout = ""
         agent_stderr = ""
         agent_rc = 0
+        prompt_text = task.get("ticket_prompt") if (prompt_style == "ticket" and task.get("ticket_prompt")) else task["prompt"]
         try:
-            a_proc = run_cmd(cmd, cwd=wt_path, env=env, timeout=agent_timeout, input_text=task["prompt"])
+            a_proc = run_cmd(cmd, cwd=wt_path, env=env, timeout=agent_timeout, input_text=prompt_text)
             agent_stdout = a_proc.stdout
             agent_stderr = a_proc.stderr
             agent_rc = a_proc.returncode
@@ -3013,12 +3316,18 @@ def _run_single_trial(
             else 0.0
         )
 
-        # Diff stat excluding harness files
+        # Diff stat & full patch capture (saved by default before test restoration & cleanup)
         diff_args = [
             "git", "diff", "--stat", "--", ".",
             ":!CLAUDE.md", ":!AGENTS.md", f":!{HARNESS_RULE_GLOB}", f":!{HARNESS_SKILL_GLOB}",
         ]
         diff_stat_proc = run_cmd(diff_args, cwd=wt_path)
+        diff_path_str: Optional[str] = None
+        if diffs_dir is not None:
+            diffs_dir.mkdir(parents=True, exist_ok=True)
+            diff_file = diffs_dir / f"{task['id']}-{arm_name}-t{trial_idx}.patch"
+            diff_file.write_text(_capture_sandbox_diff(wt_path, overlaid), encoding="utf-8")
+            diff_path_str = str(diff_file)
 
         # Anti-cheat grading: restore test files & apply sealed test patch
         _restore_test_files(wt_path, task)
@@ -3061,6 +3370,7 @@ def _run_single_trial(
             "test_exit_code": test_rc,
             "test_log_tail": test_tail,
             "diff_stat": diff_stat_proc.stdout.strip(),
+            "diff_path": diff_path_str,
         }
     finally:
         _run_teardown(
@@ -3128,11 +3438,60 @@ def _redact_report(full_report: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _changed_rule_files(repo: pathlib.Path, state_dir: pathlib.Path) -> Dict[str, List[str]]:
+    """Return {rule_rel_path: [path_globs]} for new or modified .claude/rules/*.md vs snapshot."""
+    backup_files = _load_backup_harness(state_dir)
+    current = collect_harness_files(repo)
+    changed: Dict[str, List[str]] = {}
+    fallback: Dict[str, List[str]] = {}
+    for rel, raw in current.items():
+        if not (rel.startswith(HARNESS_RULE_GLOB + "/") and rel.endswith(".md")):
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        fm, _body, err = parse_simple_frontmatter(text)
+        if err or not fm or "paths" not in fm:
+            pats = ["**"]
+        else:
+            raw_pats = fm["paths"]
+            pats = [raw_pats] if isinstance(raw_pats, str) else [str(p) for p in raw_pats]
+        fallback[rel] = pats
+        if rel not in backup_files or backup_files[rel] != raw:
+            changed[rel] = pats
+    return changed if changed else fallback
+
+
+def _matching_rules_for_task(task: Dict[str, Any], rule_globs: Dict[str, List[str]]) -> List[str]:
+    prod_files = task.get("prod_files") or []
+    matched: List[str] = []
+    for rel, pats in sorted(rule_globs.items()):
+        if any(glob_matches_any(p, prod_files) for p in pats):
+            matched.append(rel)
+    return matched
+
+
+def _compute_rule_coverage(validated: Sequence[Tuple[str, Dict[str, Any]]], rule_globs: Dict[str, List[str]]) -> Dict[str, Any]:
+    per_rule: Dict[str, int] = {rel: 0 for rel in sorted(rule_globs.keys())}
+    tasks_matching = 0
+    for _lbl, task in validated:
+        matched = _matching_rules_for_task(task, rule_globs)
+        if matched:
+            tasks_matching += 1
+        for r in matched:
+            per_rule[r] = per_rule.get(r, 0) + 1
+    unmatched = [r for r, cnt in sorted(per_rule.items()) if cnt == 0]
+    return {
+        "validated_count": len(validated),
+        "tasks_matching_rules": tasks_matching,
+        "per_rule": per_rule,
+        "unmatched_rules": unmatched,
+    }
+
+
 def render_scorecard_markdown(report: Dict[str, Any]) -> str:
     sc = report["scorecard"]
-    turns_delta = f"{sc['turns_reduction_pct']:+.1f}% saved" if sc["turns_reduction_pct"] is not None else "n/a"
-    tools_delta = f"{sc['tool_calls_reduction_pct']:+.1f}% saved" if sc["tool_calls_reduction_pct"] is not None else "n/a"
-    dur_delta = f"{sc['duration_reduction_pct']:+.1f}% saved" if sc["duration_reduction_pct"] is not None else "n/a"
+    turns_delta = _format_delta_pct(sc["turns_reduction_pct"], kind="count")
+    tools_delta = _format_delta_pct(sc["tool_calls_reduction_pct"], kind="count")
+    dur_delta = _format_delta_pct(sc["duration_reduction_pct"], kind="duration")
     mean_b_turns = sc["mean_baseline_turns"] if sc["mean_baseline_turns"] is not None else "n/a"
     mean_t_turns = sc["mean_treated_turns"] if sc["mean_treated_turns"] is not None else "n/a"
     mean_b_tools = sc["mean_baseline_tool_calls"] if sc["mean_baseline_tool_calls"] is not None else "n/a"
@@ -3146,25 +3505,38 @@ def render_scorecard_markdown(report: Dict[str, Any]) -> str:
     t_ci = sc.get("treated_ci_95") or [0.0, 0.0]
     redacted = bool(report.get("redacted", True))
     paired_total = sc.get("total_paired_trials", sc["validated_count"])
+    task_p = sc.get("task_permutation_p", sc.get("mcnemar_p", 1.0))
+    disc = sc.get("discriminating_tasks", 0)
+    ap = sc.get("always_pass_tasks", 0)
+    af = sc.get("always_fail_tasks", 0)
 
     lines: List[str] = [
         f"### repo-gym eval Scorecard — **{sc['verdict']}**",
         "",
-        f"- **Run ID:** `{report['run_id']}` | **Isolation:** `{report.get('isolation', 'archive')}` | **Trials/task:** {report.get('trials', 1)}",
-        f"- **Validated F2P tasks:** {sc['validated_count']} ({paired_total} paired trial(s), skipped: {len(report.get('skipped', []))})",
+        f"- **Run ID:** `{report['run_id']}` | **Isolation:** `{report.get('isolation', 'archive')}` | **Trials/task:** {report.get('trials', 1)} | **Prompt:** `{report.get('prompt_style', 'pr')}`",
+        f"- **Validated F2P tasks:** {sc['validated_count']} ({disc} discriminating, {ap} always-pass, {af} always-fail; {paired_total} paired trial(s), skipped: {len(report.get('skipped', []))})",
         f"- **Baseline fingerprint:** `{report['baseline_fingerprint'][:12]}` | **Treated fingerprint:** `{report['treated_fingerprint'][:12]}`",
-        f"- **Exact McNemar p-value:** `{sc['mcnemar_p']}` | **Total cost:** `${sc.get('total_cost_usd', 0.0):.4f}`",
+        f"- **Task-level permutation p-value:** `{task_p}` (trial McNemar p=`{sc['mcnemar_p']}`) | **Total cost:** `${sc.get('total_cost_usd', 0.0):.4f}`",
         "",
         "| Metric | Baseline | Treated | Delta |",
         "| :--- | :---: | :---: | :---: |",
         f"| Trial pass rate | {sc['baseline_trial_passes']}/{paired_total} (CI {b_ci[0]:.0%}–{b_ci[1]:.0%}) | {sc['treated_trial_passes']}/{paired_total} (CI {t_ci[0]:.0%}–{t_ci[1]:.0%}) | {sc['treated_trial_passes'] - sc['baseline_trial_passes']:+d} |",
-        f"| Mean effective turns | {mean_b_turns} | {mean_t_turns} | {turns_delta} |",
+        f"| Mean effective turns* | {mean_b_turns} | {mean_t_turns} | {turns_delta} |",
         f"| Mean tool calls | {mean_b_tools} | {mean_t_tools} | {tools_delta} |",
         f"| Mean duration (s) | {mean_b_dur} | {mean_t_dur} | {dur_delta} |",
         f"| Mean file recall | {mean_b_rec} | {mean_t_rec} | — |",
         "",
-        f"- Fixed trials: **{sc['fixed_by_harness']}** | Regressed trials: **{sc['regressed_by_harness']}** | Both pass: **{sc['both_pass']}** | Both fail: **{sc['both_fail']}**",
+        f"- Tasks: **{sc.get('tasks_improved', 0)}** improved, **{sc.get('tasks_regressed', 0)}** regressed, **{sc.get('tasks_tied', 0)}** tied | "
+        f"Trials: {sc['fixed_by_harness']} fixed, {sc['regressed_by_harness']} regressed, {sc['both_pass']} both pass, {sc['both_fail']} both fail",
+        "- *Effective turns count each assistant message in stream-json (including parallel tool-use messages), which can exceed Claude CLI's `--max-turns` counter.",
     ]
+    rcov = report.get("rule_coverage")
+    if isinstance(rcov, dict) and rcov.get("per_rule"):
+        lines.append(f"- **Rule coverage:** {rcov.get('tasks_matching_rules', 0)}/{rcov.get('validated_count', 0)} validated task(s) touched changed `.claude/rules/*.md` files")
+        for rname, cnt in sorted((rcov.get("per_rule") or {}).items()):
+            lines.append(f"  - `{rname}`: {cnt} task(s)")
+        if rcov.get("tasks_matching_rules", 0) == 0:
+            lines.append("  - **Warning:** No evaluated task exercised the new/modified rules — this eval cannot measure them.")
     for note in sc.get("notes", []):
         lines.append(f"- Note: {note}")
 
@@ -3220,6 +3592,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     workers = max(1, int(getattr(args, "workers", 1) or 1))
     arms_to_run = ["baseline", "treated"] if args.arms == "both" else [args.arms]
     num_trials = max(1, int(args.trials))
+    prompt_style = str(getattr(args, "prompt_style", "pr") or "pr")
+    skip_underspec = bool(getattr(args, "skip_underspecified", False))
+    prefer_rule_covered = bool(getattr(args, "prefer_rule_covered", True))
+    calibrate_k = max(0, int(getattr(args, "calibrate_baseline", 0) or 0))
+    run_review_after = bool(getattr(args, "blind_review", False))
 
     empty_mcp_path = state_dir / "empty_mcp.json"
     empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
@@ -3236,6 +3613,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if not args.json:
             sys.stderr.write(msg + "\n")
             sys.stderr.flush()
+
+    hints = detect_tooling_hints(repo)
+    if args.isolation == "archive" and (hints.get("has_test_db_risk") or workers > 1):
+        log_progress(
+            "warning: --isolation archive creates standalone /tmp repos (not git worktrees). "
+            "If your test setup creates per-worktree databases, key them off REPO_GYM_SANDBOX_DIR "
+            "or REPO_GYM_WORKER_ID (MIX_TEST_PARTITION) to avoid colliding on one shared test DB."
+        )
+
+    rule_globs = _changed_rule_files(repo, state_dir)
+    all_holdout_tasks = list(holdout.get("tasks", []))
+    if prefer_rule_covered and rule_globs:
+        all_holdout_tasks.sort(
+            key=lambda t: (-len(_matching_rules_for_task(t, rule_globs)), 0),
+        )
 
     validated: List[Tuple[str, Dict[str, Any]]] = []
     skipped: List[Dict[str, Any]] = []
@@ -3297,10 +3689,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
         run_dir.mkdir(parents=True, exist_ok=True)
         partial_path = run_dir / "partial.jsonl"
 
+    diffs_dir = run_dir / "diffs"
+    diffs_dir.mkdir(parents=True, exist_ok=True)
+    cal_diffs_dir = run_dir / "calibration_diffs"
+
     if not validated:
-        for idx, task in enumerate(holdout.get("tasks", []), start=1):
+        for idx, task in enumerate(all_holdout_tasks, start=1):
             if len(validated) >= args.limit:
                 break
+            if skip_underspec and task.get("underspecified_literals"):
+                lits = task["underspecified_literals"]
+                log_progress(f"[preflight] Candidate {idx}: SKIPPED_UNDERSPECIFIED_LITERALS ({len(lits)} literal(s))")
+                skipped.append({
+                    "id": task["id"],
+                    "reason": "SKIPPED_UNDERSPECIFIED_LITERALS",
+                    "detail": f"Test asserts {len(lits)} exact string(s) absent from prompt & base code.",
+                })
+                continue
             task_label = f"Task {len(validated) + 1}"
             log_progress(f"[preflight] Checking candidate {idx}...")
             status, detail = _run_preflight_task(
@@ -3316,12 +3721,65 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 test_timeout=test_timeout,
                 task_label=f"candidate-{idx}",
             )
-            if status == "VALID":
-                log_progress(f"[preflight] {task_label}: VALID")
-                validated.append((task_label, task))
-            else:
+            if status != "VALID":
                 log_progress(f"[preflight] Candidate {idx}: {status}")
                 skipped.append({"id": task["id"], "reason": status, "detail": detail})
+                continue
+            if calibrate_k > 0 and args.arms == "both" and not resume_arg:
+                cal_passes = 0
+                for c_idx in range(1, calibrate_k + 1):
+                    cal_wt = run_wt_root / f"{task['id']}-calibrate-t{c_idx}"
+                    cal_res = _run_single_trial(
+                        repo=repo,
+                        wt_path=cal_wt,
+                        task=task,
+                        task_label=f"calibrate-{idx}",
+                        arm_name="baseline",
+                        trial_idx=c_idx,
+                        harness_files=baseline_files,
+                        test_cmd_tmpl=args.test_cmd,
+                        setup_cmd=args.setup_cmd,
+                        teardown_cmd=args.teardown_cmd,
+                        claude_cmd=args.claude_cmd,
+                        max_turns=args.max_turns,
+                        agent_timeout=agent_timeout,
+                        setup_timeout=setup_timeout,
+                        test_timeout=test_timeout,
+                        permission_mode=args.permission_mode,
+                        allowed_tools=allowed_tools,
+                        model=args.model,
+                        isolation=args.isolation,
+                        isolate_claude=args.isolate_claude,
+                        empty_mcp_path=empty_mcp_path,
+                        keep_worktrees=False,
+                        worker_id=1,
+                        workers_total=1,
+                        prompt_style=prompt_style,
+                        diffs_dir=cal_diffs_dir,
+                    )
+                    if cal_res.get("passed"):
+                        cal_passes += 1
+                if cal_passes == calibrate_k:
+                    log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_PASS ({cal_passes}/{calibrate_k})")
+                    skipped.append({
+                        "id": task["id"],
+                        "reason": "SKIPPED_SATURATED_ALWAYS_PASS",
+                        "detail": f"Baseline passed all {calibrate_k} calibration run(s).",
+                    })
+                    continue
+                if cal_passes == 0:
+                    log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_FAIL (0/{calibrate_k})")
+                    skipped.append({
+                        "id": task["id"],
+                        "reason": "SKIPPED_SATURATED_ALWAYS_FAIL",
+                        "detail": f"Baseline failed all {calibrate_k} calibration run(s).",
+                    })
+                    continue
+                log_progress(f"[calibrate] {task_label}: discriminating ({cal_passes}/{calibrate_k} baseline) — using fresh paired trials")
+            log_progress(f"[preflight] {task_label}: VALID")
+            validated.append((task_label, task))
+
+    rule_coverage = _compute_rule_coverage(validated, rule_globs) if rule_globs else None
 
     write_json(run_dir / "run_meta.json", {
         "run_id": run_id,
@@ -3379,6 +3837,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 keep_worktrees=args.keep_worktrees,
                 worker_id=wid,
                 workers_total=workers,
+                prompt_style=prompt_style,
+                diffs_dir=diffs_dir,
             )
             with io_lock:
                 trial_results_map[(task["id"], arm, t_idx)] = trial_res
@@ -3446,6 +3906,10 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "workers": workers,
         "resumed": bool(resume_arg),
         "trials": num_trials,
+        "prompt_style": prompt_style,
+        "calibrate_baseline": calibrate_k,
+        "rule_coverage": rule_coverage,
+        "diffs_dir": str(diffs_dir),
         "allowed_tools": allowed_tools,
         "arms": args.arms,
         "redacted": False,
@@ -3462,11 +3926,28 @@ def cmd_eval(args: argparse.Namespace) -> int:
     write_json(state_dir / "runs" / "latest.json", redacted_report)
     write_json(state_dir / "runs" / "latest_unredacted.json", full_report)
 
+    blind_review_res: Optional[Dict[str, Any]] = None
+    if run_review_after and args.arms == "both":
+        blind_review_res = run_blind_review(
+            repo=repo,
+            state_dir=state_dir,
+            run_id=run_id,
+            claude_cmd=args.claude_cmd,
+            model=args.model,
+            timeout=min(agent_timeout, 300),
+        )
+
     display_report = full_report if args.show_titles else redacted_report
     if args.json:
-        print(json.dumps(display_report, indent=2))
+        out_obj = dict(display_report)
+        if blind_review_res is not None:
+            out_obj["blind_review"] = blind_review_res
+        print(json.dumps(out_obj, indent=2))
     else:
         print(render_scorecard_markdown(display_report))
+        if blind_review_res is not None:
+            print("")
+            print(render_blind_review_markdown(blind_review_res))
     return 0
 
 
@@ -3569,6 +4050,174 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
                 print(f"- Error tail: `{snippet}`")
             print()
         print(f"> **Pruning rule:** {payload['guidance']}")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: review (Blind A/B Diff Judge)
+# ---------------------------------------------------------------------------
+
+def _parse_review_json(raw_stdout: str) -> Dict[str, Any]:
+    parsed = _parse_agent_output(raw_stdout)
+    text = (parsed.get("result_text") or raw_stdout or "").strip()
+    m = re.search(r"\{[^{}]*\"winner\"[^{}]*\}", text, re.DOTALL)
+    if m:
+        try:
+            obj = json.loads(m.group(0))
+            w = str(obj.get("winner") or "TIE").upper().strip()
+            if w not in ("A", "B", "TIE"):
+                w = "TIE"
+            return {"winner": w, "reason": str(obj.get("reason") or "")[:300]}
+        except ValueError:
+            pass
+    return {"winner": "TIE", "reason": "Could not parse reviewer verdict"}
+
+
+def run_blind_review(
+    repo: pathlib.Path,
+    state_dir: pathlib.Path,
+    run_id: str = "latest",
+    claude_cmd: str = "claude",
+    model: Optional[str] = None,
+    timeout: int = 180,
+) -> Dict[str, Any]:
+    """Compare saved baseline vs treated diffs blindly in randomized A/B order."""
+    if run_id == "latest":
+        cand = state_dir / "runs" / "latest_unredacted.json"
+        report_path = cand if cand.is_file() else (state_dir / "runs" / "latest.json")
+    else:
+        cand = state_dir / "runs" / run_id / "report_unredacted.json"
+        report_path = cand if cand.is_file() else (state_dir / "runs" / run_id / "report.json")
+    if not report_path.is_file():
+        raise RepoGymError(f"Eval report not found at {report_path}", code="NO_REPORT")
+
+    report = read_json(report_path)
+    actual_run_id = str(report.get("run_id") or run_id)
+    run_dir = state_dir / "runs" / actual_run_id
+    empty_mcp_path = state_dir / "empty_mcp.json"
+    if not empty_mcp_path.is_file():
+        empty_mcp_path.parent.mkdir(parents=True, exist_ok=True)
+        empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
+
+    pairs: List[Dict[str, Any]] = []
+    treated_wins = 0
+    baseline_wins = 0
+    ties = 0
+    identical_pairs = 0
+
+    for row in report.get("results", []):
+        task_id = str(row.get("id") or "")
+        label = str(row.get("label") or task_id)
+        b_trials = _arm_trials_list(row.get("baseline"))
+        t_trials = _arm_trials_list(row.get("treated"))
+        for i in range(min(len(b_trials), len(t_trials))):
+            bp = b_trials[i].get("diff_path")
+            tp = t_trials[i].get("diff_path")
+            if not bp or not tp:
+                continue
+            b_file = pathlib.Path(str(bp))
+            t_file = pathlib.Path(str(tp))
+            if not b_file.is_file() or not t_file.is_file():
+                continue
+            b_diff = b_file.read_text(encoding="utf-8", errors="replace")
+            t_diff = t_file.read_text(encoding="utf-8", errors="replace")
+            if b_diff.strip() == t_diff.strip():
+                ties += 1
+                identical_pairs += 1
+                pairs.append({
+                    "label": label,
+                    "trial": i + 1,
+                    "winner": "TIE",
+                    "identical": True,
+                    "reason": "Byte-identical diffs",
+                })
+                continue
+
+            digest = int(sha256_text(f"{actual_run_id}:{task_id}:{i + 1}")[:8], 16)
+            swap = (digest % 2) == 1
+            diff_a, diff_b = (t_diff, b_diff) if swap else (b_diff, t_diff)
+            prompt = (
+                "You are a blind senior code reviewer comparing two anonymous candidate patches (Solution A vs Solution B) "
+                "for the same repository task. Judge correctness, adherence to conventions, error handling, edge cases, "
+                "and simplicity. Do NOT assume either is better.\n\n"
+                "Reply with ONLY a JSON object: {\"winner\": \"A\" | \"B\" | \"TIE\", \"reason\": \"<1 sentence>\"}\n\n"
+                f"--- SOLUTION A ---\n{diff_a[:12000]}\n\n"
+                f"--- SOLUTION B ---\n{diff_b[:12000]}\n"
+            )
+            cmd = [
+                claude_cmd, "-p",
+                "--output-format", "json",
+                "--no-session-persistence",
+                "--setting-sources", "project,local",
+                "--strict-mcp-config",
+                "--mcp-config", str(empty_mcp_path),
+                "--max-turns", "1",
+            ]
+            if model:
+                cmd.extend(["--model", model])
+            env = dict(os.environ)
+            env.pop("CLAUDECODE", None)
+            proc = run_cmd(cmd, cwd=repo, env=env, timeout=timeout, input_text=prompt)
+            verdict = _parse_review_json(proc.stdout)
+            raw_w = verdict["winner"]
+            if raw_w == "TIE":
+                mapped = "TIE"
+                ties += 1
+            elif (raw_w == "A" and swap) or (raw_w == "B" and not swap):
+                mapped = "TREATED"
+                treated_wins += 1
+            else:
+                mapped = "BASELINE"
+                baseline_wins += 1
+            pairs.append({
+                "label": label,
+                "trial": i + 1,
+                "winner": mapped,
+                "identical": False,
+                "reason": verdict["reason"],
+            })
+
+    review_out = {
+        "run_id": actual_run_id,
+        "pairs_reviewed": len(pairs),
+        "identical_pairs": identical_pairs,
+        "treated_wins": treated_wins,
+        "baseline_wins": baseline_wins,
+        "ties": ties,
+        "sign_test_p": exact_mcnemar_p(treated_wins, baseline_wins),
+        "pairs": pairs,
+    }
+    write_json(run_dir / "blind_review.json", review_out)
+    return review_out
+
+
+def render_blind_review_markdown(rev: Dict[str, Any]) -> str:
+    lines = [
+        f"### repo-gym review (Blind A/B Diff Judge — `{rev['run_id']}`)",
+        "",
+        f"- **Pairs reviewed:** {rev['pairs_reviewed']} ({rev['identical_pairs']} byte-identical)",
+        f"- **Treated wins:** **{rev['treated_wins']}** | **Baseline wins:** **{rev['baseline_wins']}** | **Ties:** **{rev['ties']}** (exact sign test p=`{rev['sign_test_p']}`)",
+    ]
+    for p in rev.get("pairs", []):
+        lines.append(f"- `{p['label']}` (t{p['trial']}): **{p['winner']}** — {p['reason']}")
+    return "\n".join(lines)
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    repo = pathlib.Path(args.repo).resolve()
+    state_dir = resolve_state_dir(repo, args.state_dir)
+    res = run_blind_review(
+        repo=repo,
+        state_dir=state_dir,
+        run_id=str(args.run_id),
+        claude_cmd=str(args.claude_cmd),
+        model=args.model,
+        timeout=int(args.timeout),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(render_blind_review_markdown(res))
     return 0
 
 
@@ -3851,6 +4500,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--workers", type=int, default=1, help="Parallel sandbox workers (default: 1).")
     p_eval.add_argument("--resume", default=None, help="Resume an interrupted run ID (or 'latest') from partial.jsonl.")
     p_eval.add_argument("--force-resume", action="store_true", help="Resume even if harness fingerprint changed.")
+    p_eval.add_argument("--prompt-style", choices=["pr", "ticket"], default="pr", help="Use 'ticket' to strip post-hoc implementation/testing sections.")
+    p_eval.add_argument("--skip-underspecified", action="store_true", help="Skip tasks whose tests assert exact prose strings missing from prompt/base.")
+    p_eval.add_argument("--prefer-rule-covered", dest="prefer_rule_covered", action="store_true", default=True, help="Prioritize tasks touching changed .claude/rules/ files.")
+    p_eval.add_argument("--no-prefer-rule-covered", dest="prefer_rule_covered", action="store_false")
+    p_eval.add_argument("--calibrate-baseline", type=int, default=0, help="Pre-screen tasks with K baseline runs and drop saturated 0/K or K/K tasks (fresh trials used for A/B).")
+    p_eval.add_argument("--blind-review", action="store_true", help="Run blind A/B diff review after eval finishes.")
     p_eval.add_argument("--max-turns", type=int, default=40)
     p_eval.add_argument("--timeout", type=int, default=1200, help="Fallback timeout in seconds.")
     p_eval.add_argument("--agent-timeout", type=int, default=None, help="Agent subprocess timeout in seconds.")
@@ -3882,6 +4537,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument("--json", action="store_true")
     p_diag.add_argument("--markdown", action="store_true")
     p_diag.set_defaults(func=cmd_diagnose)
+
+    p_rev = sub.add_parser("review", help="Blind A/B code review of saved baseline vs treated diffs.")
+    p_rev.add_argument("--repo", default=".")
+    p_rev.add_argument("--state-dir", default=None)
+    p_rev.add_argument("--run-id", default="latest")
+    p_rev.add_argument("--claude-cmd", default="claude")
+    p_rev.add_argument("--model", default=None)
+    p_rev.add_argument("--timeout", type=int, default=180)
+    p_rev.add_argument("--json", action="store_true")
+    p_rev.add_argument("--markdown", action="store_true")
+    p_rev.set_defaults(func=cmd_review)
 
     p_guide = sub.add_parser("guide", help="Spatio-temporal task navigation brief (entrypoints, co-change, hotspots, rules, reviews).")
     p_guide.add_argument("--repo", default=".")

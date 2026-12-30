@@ -23,10 +23,10 @@ Teach Claude Code how to work in this repository—and **prove with an A/B PR-re
 The user only needs to type `/repo-gym` (or `/repo-gym /path/to/learnings`) — **do not ask them for test commands, flags, worker counts, or timeouts**. Drive all phases automatically:
 
 1. Run `doctor` + `snapshot`, discover and verify the fastest single-file test command (plus `--setup-cmd` / `--teardown-cmd` if deps or test DBs need setup/cleanup).
-2. Auto-size `mine`: use `--days 180 --limit 300` on large active repos, `--limit 80` on smaller repos; pass `--learnings-dir` if the user supplied a folder path.
-3. Author concise `CLAUDE.md` / `.claude/rules/*.md` from `train_digest.md`, include a 1-line tip in `CLAUDE.md` to run `repo-gym guide --task "<summary>"` on unfamiliar subsystems, and pass `audit-harness --strict --strict-symbols` (fixing any stale paths/symbols against `HEAD`).
-4. Run `eval` with `--workers 2` (or `4` when safe without shared DB contention, `1` otherwise), resuming with `--resume latest` if interrupted.
-5. Act on the verdict automatically (keep `IMPROVED`, at most 1 pruning retry on `REGRESSED`/`NEUTRAL`, auto-rollback if still regressed) and present the concise scorecard.
+2. Auto-size `mine`: use `--days 180 --limit 1500 --holdout-count 20` on large active repos (GraphQL pagination avoids Search's 1,000-PR cap), or `--limit 80 --holdout-count 10` on smaller repos; pass `--learnings-dir` if the user supplied a folder path.
+3. Author concise `CLAUDE.md` / `.claude/rules/*.md` from `train_digest.md`, and pass `audit-harness --strict --strict-symbols` (fixing any stale paths/symbols against `HEAD`). Only add a `repo-gym guide` pointer to `CLAUDE.md` as an **optional** note (teammates without the plugin won't have it).
+4. Run `eval` with `--prompt-style ticket --skip-underspecified --prefer-rule-covered --calibrate-baseline 2 --workers 2` (or `4` when safe without shared DB contention, `1` otherwise), resuming with `--resume latest` if interrupted. Every run's diff is saved under `runs/<run_id>/diffs/` automatically; run `repo-gym review` for blind A/B code quality comparison on rules that unit tests don't assert.
+5. Act on the verdict automatically (keep `IMPROVED`, report `NO_DETECTABLE_DIFFERENCE` honestly, at most 1 pruning retry on `REGRESSED`/`NO_DETECTABLE_DIFFERENCE`, auto-rollback if still `REGRESSED`) and present the concise scorecard + rule coverage report.
 
 ---
 
@@ -85,13 +85,20 @@ Fix every `ERROR` (`CLAUDE_MD_BLOAT`, `RULE_FRONTMATTER`, `SKILL_FRONTMATTER`, `
 Run the isolated evaluation comparing Arm A (`baseline` from snapshot) vs. Arm B (`treated` from live repo) on the sealed holdout set. See [replay-design.md](references/replay-design.md) for isolation guarantees.
 
 ```bash
-repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] [--teardown-cmd "<cmd>"] --limit 5 --trials 1 --workers 2 --max-turns 40 --markdown
+repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] [--teardown-cmd "<cmd>"] \
+  --limit 5 --trials 2 --workers 2 --prompt-style ticket --skip-underspecified \
+  --calibrate-baseline 2 --max-turns 40 --markdown
+# Optional blind A/B diff review of saved patches:
+repo-gym review --repo . --markdown
 # Resume an interrupted run cleanly from partial.jsonl:
 repo-gym eval --repo . --test-cmd "<verified-cmd>" --resume latest --workers 2 --markdown
 ```
 
 - Pre-flight validates every holdout task is genuinely **Fail-to-Pass (F2P)** at `base_commit` and passing at `head_commit` before spending Claude turns.
-- Defaults to `--isolation archive` (single-commit snapshot with **zero future git history**), `--setting-sources project,local`, `--strict-mcp-config`, `stdin` prompt delivery (hidden from `ps`), auto-derived `--allowedTools` for your test command, and `stream-json --verbose` turn/tool counting.
+- `--prefer-rule-covered` (default on) selects tasks touching changed `.claude/rules/*.md` files first and reports per-rule coverage.
+- `--calibrate-baseline K` drops saturated `0/K` and `K/K` tasks and then runs **fresh** paired trials (zero regression-to-the-mean bias).
+- Every run saves its full diff under `runs/<run_id>/diffs/` automatically (even without `--keep-worktrees`).
+- Defaults to `--isolation archive` (single-commit snapshot with **zero future git history** — note: archive sandboxes are standalone `/tmp` repos, so key per-sandbox DBs off `REPO_GYM_SANDBOX_DIR` or `REPO_GYM_WORKER_ID`/`MIX_TEST_PARTITION`), `--setting-sources project,local`, `--strict-mcp-config`, `stdin` prompt delivery (hidden from `ps`), auto-derived `--allowedTools` for your test command, and `stream-json --verbose` turn/tool counting.
 - Pass `--teardown-cmd "<cmd>"` to clean up ephemeral databases/containers created inside each sandbox (`REPO_GYM_SANDBOX_DIR`).
 - Prints live progress to `stderr`, appends every completed trial to `partial.jsonl`, redacts PR titles/IDs in default reports (`report.json`; full copy saved to `report_unredacted.json`).
 - Grading restores all test files and applies the sealed `.test.patch` after the agent finishes (preventing test tampering).
@@ -104,7 +111,7 @@ Present the exact `repo-gym eval` scorecard to the user:
 
 - **`IMPROVED` or `IMPROVED_EFFICIENCY`:** Keep the harness and summarize the files added/changed for human review before committing.
 - **`TENTATIVE_IMPROVEMENT`:** Treated beat baseline, but statistical confidence is low (`p > 0.10` or mixed regressions). Re-run with `--trials 3` or more tasks before treating it as a confirmed win.
-- **`REGRESSED` or `NEUTRAL`:**
+- **`REGRESSED` or `NO_DETECTABLE_DIFFERENCE`:**
   1. Run `repo-gym diagnose --repo . --markdown` to see which tasks regressed/failed and which `.claude/rules/*.md` globs were active.
   2. Perform **at most 1 pruning/tightening pass** using *general* repository principles only (cut noisy or conflicting rules, sharpen vague commands — never add hints for specific holdout tasks).
   3. Re-run `repo-gym audit-harness --repo . --strict` and `repo-gym eval ... --markdown`.

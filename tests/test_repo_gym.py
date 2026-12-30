@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.4.0", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.5.0", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -224,21 +224,27 @@ class TestPureHelpers(unittest.TestCase):
             {"baseline": {"passed": True, "num_turns": 10, "duration_sec": 20.0}, "treated": {"passed": True, "num_turns": 7, "duration_sec": 18.0}},
         ]
         self.assertEqual(repo_gym.compute_scorecard(eff)["verdict"], "IMPROVED_EFFICIENCY")
-        # NEUTRAL when turns drop but duration regresses > 5%
+        # NO_DETECTABLE_DIFFERENCE when turns drop but duration regresses > 5%
         eff_slow = [
             {"baseline": {"passed": True, "num_turns": 10, "duration_sec": 20.0}, "treated": {"passed": True, "num_turns": 7, "duration_sec": 23.0}},
         ]
-        self.assertEqual(repo_gym.compute_scorecard(eff_slow)["verdict"], "NEUTRAL")
-        # REGRESSED
-        reg = [
+        self.assertEqual(repo_gym.compute_scorecard(eff_slow)["verdict"], "NO_DETECTABLE_DIFFERENCE")
+        # Single-task dip is NO_DETECTABLE_DIFFERENCE, NOT REGRESSED
+        one_reg = [
             {"baseline": {"passed": True, "num_turns": 5}, "treated": {"passed": False, "num_turns": 8}},
         ]
-        self.assertEqual(repo_gym.compute_scorecard(reg)["verdict"], "REGRESSED")
-        # NEUTRAL
+        self.assertEqual(repo_gym.compute_scorecard(one_reg)["verdict"], "NO_DETECTABLE_DIFFERENCE")
+        # Multi-task consistent regression (5 tasks, p=0.0625) IS REGRESSED
+        strong_reg = [
+            {"baseline": {"passed": True, "num_turns": 5}, "treated": {"passed": False, "num_turns": 8}}
+            for _ in range(5)
+        ]
+        self.assertEqual(repo_gym.compute_scorecard(strong_reg)["verdict"], "REGRESSED")
+        # NO_DETECTABLE_DIFFERENCE on tie
         neu = [
             {"baseline": {"passed": True, "num_turns": 10, "duration_sec": 20.0}, "treated": {"passed": True, "num_turns": 9, "duration_sec": 19.0}},
         ]
-        self.assertEqual(repo_gym.compute_scorecard(neu)["verdict"], "NEUTRAL")
+        self.assertEqual(repo_gym.compute_scorecard(neu)["verdict"], "NO_DETECTABLE_DIFFERENCE")
 
     def test_exact_mcnemar_and_wilson_ci(self) -> None:
         self.assertEqual(repo_gym.exact_mcnemar_p(0, 0), 1.0)
@@ -1080,6 +1086,218 @@ class TestV040Features(unittest.TestCase):
             nb_files = [n["file"] for n in guide["cochange_neighbors"]]
             self.assertIn("src/ledger.py", nb_files)
             self.assertIn(".claude/rules/billing.md", guide["active_rules"])
+
+
+class TestV050Features(unittest.TestCase):
+    def test_elixir_predicate_bang_and_stdlib_symbols_and_no_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "exrepo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "lib").mkdir()
+            (repo / "src").mkdir()
+            (repo / "lib" / "auth.ex").write_text(
+                "defmodule MyApp.Auth do\n"
+                "  def valid?(token), do: token != nil\n"
+                "  def fetch!(id), do: id\n"
+                "  defdelegate refresh(tok), to: MyApp.Token\n"
+                "end\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "client.ts").write_text(
+                "export class ApiClient {\n"
+                "  public async getUser(id: string) { return id; }\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            (repo / "CLAUDE.md").write_text(
+                "# Repo\n"
+                "- Elixir predicates: `valid?/1`, `fetch!/1`, `refresh/1`, `MyApp.Auth.valid?/1`\n"
+                "- Stdlib refs: `DateTime.utc_now/0`, `Decimal.new/1`, `Ecto.Changeset.cast/3`, `URLSearchParams()`\n"
+                "- TS method: `getUser()`\n",
+                encoding="utf-8",
+            )
+            res = repo_gym.audit_harness(repo, state_dir, check_symbols=True, strict_symbols=True)
+            self.assertTrue(res["passed"], res["findings"])
+            self.assertEqual(res["error_count"], 0, res["findings"])
+
+            # Truly missing symbol still fails under --strict-symbols
+            (repo / "CLAUDE.md").write_text(
+                (repo / "CLAUDE.md").read_text(encoding="utf-8") + "- Missing: `totally_nonexistent_fn/1`\n",
+                encoding="utf-8",
+            )
+            res_fail = repo_gym.audit_harness(repo, state_dir, check_symbols=True, strict_symbols=True)
+            self.assertFalse(res_fail["passed"])
+
+    def test_ticket_prompt_and_underspecified_literals(self) -> None:
+        pr_body = (
+            "Users cannot apply annual discounts during mid-cycle upgrades.\n\n"
+            "## Changes made\n"
+            "- Edited `billing/prorate.py` to divide by remaining days.\n\n"
+            "## Testing\n"
+            "- Added unit test verifying 50% discount.\n\n"
+            "```python\n"
+            "def solution(): return 42\n"
+            "```\n"
+        )
+        ticket = repo_gym.sanitize_prompt("Fix annual discount proration (#12)", pr_body, style="ticket")
+        self.assertIn("Users cannot apply annual discounts", ticket)
+        self.assertNotIn("Changes made", ticket)
+        self.assertNotIn("billing/prorate.py", ticket)
+        self.assertNotIn("def solution", ticket)
+
+        patch = (
+            "+++ b/tests/test_msg.py\n"
+            '+        self.assertEqual(msg, "Your subscription has been successfully upgraded")\n'
+            '+        self.assertEqual(ok, "already documented error message here")\n'
+        )
+        lits = repo_gym.detect_unmentioned_test_literals(
+            patch,
+            prompt_text="Return already documented error message here on conflict.",
+            base_prod_text="",
+        )
+        self.assertIn("Your subscription has been successfully upgraded", lits)
+        self.assertNotIn("already documented error message here", lits)
+
+    def test_task_level_cluster_stats_and_delta_wording(self) -> None:
+        # 5 tasks x 3 trials: 1 task dips 1/3 -> 0/3 (5/15 -> 4/15) => NO_DETECTABLE_DIFFERENCE (not REGRESSED)
+        rows = []
+        for i in range(5):
+            if i == 0:
+                b_pass = [True, False, False]
+                t_pass = [False, False, False]
+            elif i < 3:
+                b_pass = [True, True, False]
+                t_pass = [True, True, False]
+            else:
+                b_pass = [False, False, False]
+                t_pass = [False, False, False]
+            rows.append({
+                "id": f"t-{i}",
+                "label": f"Task {i + 1}",
+                "baseline": {"passed": sum(b_pass) >= 2, "trials": [{"passed": p, "num_turns": 10, "tool_calls": 10, "duration_sec": 100.0} for p in b_pass]},
+                "treated": {"passed": sum(t_pass) >= 2, "trials": [{"passed": p, "num_turns": 10, "tool_calls": 10, "duration_sec": 105.1} for p in t_pass]},
+            })
+        sc = repo_gym.compute_scorecard(rows)
+        self.assertEqual(sc["verdict"], "NO_DETECTABLE_DIFFERENCE")
+        self.assertEqual(sc["always_fail_tasks"], 2)
+        self.assertEqual(sc["discriminating_tasks"], 3)
+        self.assertEqual(sc["task_permutation_p"], 1.0)
+        md = repo_gym.render_scorecard_markdown({
+            "run_id": "test-run",
+            "baseline_fingerprint": "aaa111222333",
+            "treated_fingerprint": "bbb111222333",
+            "scorecard": sc,
+            "results": rows,
+            "skipped": [],
+            "redacted": True,
+            "rule_coverage": {"validated_count": 5, "tasks_matching_rules": 0, "per_rule": {".claude/rules/billing.md": 0}, "unmatched_rules": [".claude/rules/billing.md"]},
+        })
+        self.assertIn("5.1% slower", md)
+        self.assertNotIn("-5.1% saved", md)
+        self.assertIn("parallel tool-use messages", md)
+        self.assertIn("No evaluated task exercised", md)
+
+    def test_eval_saves_diffs_prefers_rules_calibrates_and_blind_reviews(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "v5repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init", "-b", "main")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / ".claude" / "rules").mkdir(parents=True)
+            (repo / "src" / "other.py").write_text("def other():\n    return 0\n", encoding="utf-8")
+            (repo / "tests" / "test_other.py").write_text(
+                "import unittest\nfrom src.other import other\nclass O(unittest.TestCase):\n    def test_o(self): self.assertEqual(other(), 0)\n",
+                encoding="utf-8",
+            )
+            (repo / "src" / "billing.py").write_text("def fee(x):\n    return 0\n", encoding="utf-8")
+            (repo / "tests" / "test_billing.py").write_text(
+                "import unittest\nfrom src.billing import fee\nclass B(unittest.TestCase):\n    def test_b(self): self.assertEqual(fee(10), 0)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+
+            # Training commit
+            (repo / "src" / "other.py").write_text("def other():\n    return 1\n", encoding="utf-8")
+            (repo / "tests" / "test_other.py").write_text(
+                "import unittest\nfrom src.other import other\nclass O(unittest.TestCase):\n    def test_o(self): self.assertEqual(other(), 1)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "train: update other", "2026-01-02T10:00:00Z")
+
+            # Holdout 1 (older, touches billing.py which matches new rule!)
+            (repo / "src" / "billing.py").write_text("def fee(x):\n    return x * 2\n", encoding="utf-8")
+            (repo / "tests" / "test_billing.py").write_text(
+                "import unittest\nfrom src.billing import fee\nclass B(unittest.TestCase):\n    def test_b(self): self.assertEqual(fee(10), 20)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "fix: billing fee calculation", "2026-01-03T10:00:00Z")
+
+            # Holdout 2 (newer, touches other.py which does NOT match new rule)
+            (repo / "src" / "other.py").write_text("def other():\n    return 2\n", encoding="utf-8")
+            (repo / "tests" / "test_other.py").write_text(
+                "import unittest\nfrom src.other import other\nclass O(unittest.TestCase):\n    def test_o(self): self.assertEqual(other(), 2)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "fix: other return value", "2026-01-04T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            repo_gym.main([
+                "mine", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--source", "git", "--holdout-count", "2",
+            ])
+            (repo / ".claude" / "rules" / "billing.md").write_text(
+                "---\npaths:\n  - src/billing.py\n---\nDouble the fee.\n",
+                encoding="utf-8",
+            )
+
+            # Mock claude: solves billing on treated, leaves a comment diff on baseline
+            mock_claude = pathlib.Path(tmp) / "mock_claude.py"
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'blind senior code reviewer' in prompt:\n"
+                "    # Prefer whichever solution contains 'return x * 2'\n"
+                "    a_part = prompt.split('--- SOLUTION B ---')[0]\n"
+                "    winner = 'A' if 'return x * 2' in a_part else 'B'\n"
+                "    print(json.dumps({'type':'result','result':json.dumps({'winner':winner,'reason':'Correctly doubles fee'})}))\n"
+                "    sys.exit(0)\n"
+                "if pathlib.Path('.claude/rules/billing.md').exists():\n"
+                "    pathlib.Path('src/billing.py').write_text('def fee(x):\\n    return x * 2\\n')\n"
+                "else:\n"
+                "    pathlib.Path('src/billing.py').write_text('def fee(x):\\n    return 0\\n')\n"
+                "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Edit'}]}}))\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':'ok'}))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            rc = repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest {{test_files}}",
+                "--claude-cmd", str(mock_claude),
+                "--limit", "1", "--trials", "1", "--prefer-rule-covered", "--json",
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["rule_coverage"]["tasks_matching_rules"], 1)
+            self.assertEqual(rep["rule_coverage"]["per_rule"][".claude/rules/billing.md"], 1)
+            # Saved diffs exist even without --keep-worktrees
+            diff_p = pathlib.Path(rep["results"][0]["treated"]["trials"][0]["diff_path"])
+            self.assertTrue(diff_p.is_file())
+            self.assertIn("return x * 2", diff_p.read_text(encoding="utf-8"))
+
+            # Blind review picks TREATED cleanly
+            rev = repo_gym.run_blind_review(repo, state_dir, run_id=rep["run_id"], claude_cmd=str(mock_claude))
+            self.assertEqual(rev["pairs_reviewed"], 1)
+            self.assertEqual(rev["treated_wins"], 1)
+            self.assertEqual(rev["baseline_wins"], 0)
 
 
 if __name__ == "__main__":

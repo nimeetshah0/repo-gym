@@ -1,6 +1,6 @@
 {
   "name": "repo-gym",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Mine your repo's PR history, review comments, and test suite into a verified Claude Code harness with automated A/B PR-replay benchmarking.",
   "skills": "./skills/"
 }
