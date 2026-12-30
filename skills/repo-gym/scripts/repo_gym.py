@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.7.0"
+VERSION = "0.7.1"
 
 _GIT_WORKTREE_LOCK = threading.Lock()
 
@@ -3895,6 +3895,14 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         "detail": fc["reason"],
                     })
                     continue
+                if fc["verdict"] == "UNREADABLE":
+                    log_progress(f"[fairness] Candidate {idx}: SKIPPED_FAIRNESS_UNREADABLE ({fc['reason'][:100]})")
+                    skipped.append({
+                        "id": task["id"],
+                        "reason": "SKIPPED_FAIRNESS_UNREADABLE",
+                        "detail": fc["reason"],
+                    })
+                    continue
             task_label = f"Task {len(validated) + 1}"
             log_progress(f"[preflight] Checking candidate {idx}...")
             status, detail = _run_preflight_task(
@@ -4353,18 +4361,50 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
 # Subcommand: review (Blind A/B Diff Judge)
 # ---------------------------------------------------------------------------
 
+def _strip_json_fences(text: str) -> str:
+    cleaned = (text or "").strip()
+    lines = cleaned.splitlines()
+    if lines and lines[0].lstrip().startswith("```") and lines[-1].strip().startswith("```"):
+        cleaned = "\n".join(lines[1:-1]).strip()
+    return cleaned
+
+
+def _extract_json_object(text: str, required_key: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Extract the first valid JSON dict (brace-safe across `{}` inside quoted code strings)."""
+    cleaned = _strip_json_fences(text)
+    if not cleaned:
+        return None
+    try:
+        whole = json.loads(cleaned)
+        if isinstance(whole, dict) and (required_key is None or required_key in whole):
+            return whole
+    except ValueError:
+        pass
+    decoder = json.JSONDecoder()
+    idx = 0
+    length = len(cleaned)
+    while idx < length:
+        brace = cleaned.find("{", idx)
+        if brace < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(cleaned, brace)
+            if isinstance(obj, dict) and (required_key is None or required_key in obj):
+                return obj
+            idx = max(brace + 1, end)
+        except ValueError:
+            idx = brace + 1
+    return None
+
+
 def _parse_review_json(raw_stdout: str) -> Dict[str, Any]:
     parsed = _parse_agent_output(raw_stdout)
     text = (parsed.get("result_text") or raw_stdout or "").strip()
-    m = re.search(r"\{[^{}]*\"winner\"[^{}]*\}", text, re.DOTALL)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            w = str(obj.get("winner") or "").upper().strip()
-            if w in ("A", "B", "TIE"):
-                return {"winner": w, "reason": str(obj.get("reason") or "")[:300], "readable": True}
-        except ValueError:
-            pass
+    obj = _extract_json_object(text, required_key="winner")
+    if obj is not None:
+        w = str(obj.get("winner") or "").upper().strip()
+        if w in ("A", "B", "TIE"):
+            return {"winner": w, "reason": str(obj.get("reason") or "")[:300], "readable": True}
     return {"winner": "UNREADABLE", "reason": "Unreadable reviewer verdict", "readable": False}
 
 
@@ -4483,36 +4523,38 @@ def _check_task_fairness(
         f"--- TASK DESCRIPTION ---\n{task_prompt[:4000]}\n\n"
         f"--- HIDDEN TEST PATCH ---\n{patch_text}\n"
     )
-    proc = _run_prompt_with_provider(
-        provider="claude",
-        bin_path=claude_cmd,
-        prompt=eval_prompt,
-        cwd=repo,
-        empty_mcp_path=empty_mcp_path,
-        model=model,
-        timeout=timeout,
-        disable_tools=True,
-        clean_cwd=True,
-    )
-    parsed_meta = _parse_agent_output(proc.stdout)
-    cost = float(parsed_meta.get("cost_usd") or 0.0)
-    text = (parsed_meta.get("result_text") or proc.stdout or "").strip()
-    verdict = "FAIR"
-    reason = "Defaulted to FAIR (unreadable fairness response)."
-    m = re.search(r"\{[^{}]*\"verdict\"[^{}]*\}", text, re.DOTALL)
-    if m:
-        try:
-            obj = json.loads(m.group(0))
-            v = str(obj.get("verdict") or "FAIR").upper().strip()
+    cost = 0.0
+    for _attempt in range(2):
+        proc = _run_prompt_with_provider(
+            provider="claude",
+            bin_path=claude_cmd,
+            prompt=eval_prompt,
+            cwd=repo,
+            empty_mcp_path=empty_mcp_path,
+            model=model,
+            timeout=timeout,
+            disable_tools=True,
+            clean_cwd=True,
+        )
+        parsed_meta = _parse_agent_output(proc.stdout)
+        if parsed_meta.get("cost_usd") is not None:
+            cost += float(parsed_meta["cost_usd"])
+        text = (parsed_meta.get("result_text") or proc.stdout or "").strip()
+        obj = _extract_json_object(text, required_key="verdict") if proc.returncode == 0 else None
+        if obj is not None:
+            v = str(obj.get("verdict") or "").upper().strip()
             if v in ("FAIR", "UNDERSPECIFIED"):
-                verdict = v
                 reason = str(obj.get("reason") or "")[:240]
-        except ValueError:
-            pass
-    entry = {"verdict": verdict, "reason": reason}
-    cache[cache_key] = entry
-    write_json(cache_path, cache)
-    return {"verdict": verdict, "reason": reason, "cost_usd": cost, "cached": False}
+                entry = {"verdict": v, "reason": reason}
+                cache[cache_key] = entry
+                write_json(cache_path, cache)
+                return {"verdict": v, "reason": reason, "cost_usd": cost, "cached": False}
+    return {
+        "verdict": "UNREADABLE",
+        "reason": "Unreadable fairness response.",
+        "cost_usd": cost,
+        "cached": False,
+    }
 
 
 def run_blind_review(
@@ -5703,10 +5745,22 @@ def classify_rule_probe_outcome(
     baseline_violated: int,
     treated_violated: int,
     total_trials: int,
+    baseline_no_edits: int = 0,
+    treated_no_edits: int = 0,
 ) -> str:
     """Classify a single rule's measured value from paired baseline vs treated probes."""
     if total_trials <= 0:
         return "INCONCLUSIVE"
+    if baseline_no_edits >= total_trials and treated_no_edits >= total_trials:
+        return "INVALID_PROBE"
+    if (
+        baseline_followed == 0
+        and treated_followed == 0
+        and baseline_violated == 0
+        and treated_violated == 0
+        and (baseline_no_edits + treated_no_edits) > 0
+    ):
+        return "INVALID_PROBE"
     if treated_followed > baseline_followed:
         return "KEEP"
     if treated_followed < baseline_followed:
@@ -5718,12 +5772,54 @@ def classify_rule_probe_outcome(
     return "INCONCLUSIVE"
 
 
-def _strip_json_fences(text: str) -> str:
-    cleaned = (text or "").strip()
-    lines = cleaned.splitlines()
-    if lines and lines[0].lstrip().startswith("```") and lines[-1].strip().startswith("```"):
-        cleaned = "\n".join(lines[1:-1]).strip()
-    return cleaned
+def validate_probe_against_repo(
+    repo: pathlib.Path,
+    probe: Dict[str, Any],
+    tracked: Sequence[str],
+    sym_index: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Verify a probe's target_files and backticked path/symbol references exist in the repo."""
+    tracked_set = set(tracked)
+    all_symbols: Set[str] = (sym_index or {}).get("symbols") or set()
+    all_modules: Set[str] = (sym_index or {}).get("modules") or set()
+    missing_files: List[str] = []
+    missing_symbols: List[str] = []
+
+    for tf in probe.get("target_files") or []:
+        norm_tf = str(tf).replace("\\", "/").lstrip("./")
+        if not norm_tf:
+            continue
+        if tracked_set:
+            exists = (norm_tf in tracked_set) or (repo / norm_tf).is_file()
+        else:
+            exists = (repo / norm_tf).is_file()
+        if not exists and norm_tf not in missing_files:
+            missing_files.append(norm_tf)
+
+    path_refs, sym_refs = extract_harness_code_refs(str(probe.get("prompt") or ""))
+    for pr in path_refs:
+        norm_pr = pr.replace("\\", "/").lstrip("./")
+        if norm_pr not in tracked_set and not (repo / norm_pr).is_file():
+            if norm_pr not in missing_files:
+                missing_files.append(norm_pr)
+
+    if sym_index is not None and (all_symbols or all_modules):
+        for sym in sym_refs:
+            clean = sym.strip().strip("`")
+            if not clean:
+                continue
+            base_sym = clean.split("/")[0].rstrip("()")
+            if base_sym in IGNORED_SYMBOL_NAMES or base_sym.split(".")[0] in IGNORED_SYMBOL_NAMES:
+                continue
+            if base_sym not in all_symbols and base_sym not in all_modules and base_sym.split(".")[-1] not in all_symbols:
+                if clean not in missing_symbols:
+                    missing_symbols.append(clean)
+
+    return {
+        "valid": (len(missing_files) == 0 and len(missing_symbols) == 0),
+        "missing_files": missing_files,
+        "missing_symbols": missing_symbols,
+    }
 
 
 def _generate_rule_probes(
@@ -5737,81 +5833,127 @@ def _generate_rule_probes(
     model: Optional[str],
     empty_mcp_path: pathlib.Path,
     timeout: int,
-) -> Tuple[List[Dict[str, Any]], float]:
-    """Generate realistic coding tasks designed to trigger a rule WITHOUT hinting at it."""
-    matched_files = [
+    sym_index: Optional[Dict[str, Any]] = None,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], float]:
+    """Generate repo-grounded coding tasks that trigger a rule WITHOUT hinting at it, validating refs."""
+    rule_toks = {
+        t.lower()
+        for t in WORD_TOKEN_RE.findall(rule_text or "")
+        if len(t) >= 3 and t.lower() not in STOP_TOKENS
+    }
+    by_file: Dict[str, Set[str]] = (sym_index or {}).get("by_file") or {}
+    candidates = [
         f for f in tracked
         if classify_path(f) == "prod" and any(glob_matches_any(g, [f]) for g in globs)
-    ][:3]
-    if not matched_files:
-        matched_files = [f for f in tracked if classify_path(f) == "prod"][:3]
+    ]
+    if not candidates:
+        candidates = [f for f in tracked if classify_path(f) == "prod"]
+
+    def _file_score(rel: str) -> Tuple[int, str]:
+        ftoks = {t.lower() for t in WORD_TOKEN_RE.findall(rel) if len(t) >= 3}
+        stoks = {t.lower() for s in by_file.get(rel, set()) for t in WORD_TOKEN_RE.findall(s) if len(t) >= 3}
+        overlap = len(rule_toks & (ftoks | stoks))
+        return (-overlap, rel)
+
+    matched_files = sorted(candidates, key=_file_score)[:4]
 
     snippets: List[str] = []
     for rel in matched_files:
         p = repo / rel
         if p.is_file():
             try:
-                head_txt = "\n".join(p.read_text(encoding="utf-8", errors="ignore").splitlines()[:40])
-                snippets.append(f"### `{rel}`\n```\n{head_txt}\n```")
+                head_txt = "\n".join(p.read_text(encoding="utf-8", errors="ignore").splitlines()[:120])
+                sym_list = sorted(by_file.get(rel, set()))[:25]
+                sym_hdr = f"\nSymbols in `{rel}`: {', '.join(sym_list)}" if sym_list else ""
+                snippets.append(f"### `{rel}`{sym_hdr}\n```\n{head_txt}\n```")
             except OSError:
                 continue
 
-    prompt = (
+    base_prompt = (
         f"You are designing {max(1, probes_per_rule)} realistic, concise coding task(s) to evaluate whether a coding agent "
         "naturally follows the repository rule below.\n"
         "CRITICAL: The task `prompt` must NEVER mention, quote, or hint at the rule — write it like a normal feature/bugfix ticket "
-        "that naturally exercises the exact code path where violating the rule is likely.\n\n"
+        "that naturally exercises the exact code path where violating the rule is likely.\n"
+        "GROUNDING: Reference ONLY files, functions, and symbols that actually appear in the grounding files below. Do NOT invent code or files.\n\n"
         f"## Target Rule (`{rule_file}`)\n{rule_text[:3000]}\n\n"
         f"## Grounding Files\n" + ("\n\n".join(snippets) if snippets else "(none)") + "\n\n"
         "Reply with ONLY a JSON array of objects:\n"
         '[{"prompt": "<natural ticket prompt>", "target_files": ["src/..."], '
         '"rule_summary": "<1 line>", "adherence_rubric": "<exact pass/fail check for grading the diff>"}]\n'
     )
-    proc = _run_prompt_with_provider(
-        provider="claude",
-        bin_path=claude_cmd,
-        prompt=prompt,
-        cwd=repo,
-        empty_mcp_path=empty_mcp_path,
-        model=model,
-        timeout=min(timeout, 120),
-        disable_tools=True,
-        clean_cwd=True,
-    )
-    parsed_meta = _parse_agent_output(proc.stdout)
-    cost = float(parsed_meta.get("cost_usd") or 0.0)
-    raw = _strip_json_fences(parsed_meta.get("result_text") or proc.stdout or "")
-    items: List[Any] = []
-    try:
-        loaded = json.loads(raw)
-        if isinstance(loaded, list):
-            items = loaded
-    except ValueError:
-        m = re.search(r"\[[\s\S]*\]", raw)
-        if m:
-            try:
-                loaded = json.loads(m.group(0))
-                if isinstance(loaded, list):
-                    items = loaded
-            except ValueError:
-                items = []
 
-    out: List[Dict[str, Any]] = []
-    for idx, it in enumerate(items[: max(1, probes_per_rule)], start=1):
-        if not isinstance(it, dict):
-            continue
-        p_txt = str(it.get("prompt") or "").strip()
-        if not p_txt:
-            continue
-        out.append({
-            "id": f"{pathlib.Path(rule_file).stem}-p{idx}",
-            "rule_file": rule_file,
-            "prompt": p_txt[:3000],
-            "target_files": [str(x) for x in (it.get("target_files") or matched_files[:2]) if str(x).strip()],
-            "rule_summary": str(it.get("rule_summary") or pathlib.Path(rule_file).stem)[:200],
-            "adherence_rubric": str(it.get("adherence_rubric") or rule_text[:400])[:600],
-        })
-    return out, cost
+    total_cost = 0.0
+    valid_out: List[Dict[str, Any]] = []
+    invalid_out: List[Dict[str, Any]] = []
+    feedback = ""
+
+    for attempt in range(2):
+        prompt = base_prompt + (f"\n## Correction Required\n{feedback}\n" if feedback else "")
+        proc = _run_prompt_with_provider(
+            provider="claude",
+            bin_path=claude_cmd,
+            prompt=prompt,
+            cwd=repo,
+            empty_mcp_path=empty_mcp_path,
+            model=model,
+            timeout=min(timeout, 120),
+            disable_tools=True,
+            clean_cwd=True,
+        )
+        parsed_meta = _parse_agent_output(proc.stdout)
+        total_cost += float(parsed_meta.get("cost_usd") or 0.0)
+        raw = _strip_json_fences(parsed_meta.get("result_text") or proc.stdout or "")
+        items: List[Any] = []
+        try:
+            loaded = json.loads(raw)
+            if isinstance(loaded, list):
+                items = loaded
+        except ValueError:
+            m = re.search(r"\[[\s\S]*\]", raw)
+            if m:
+                try:
+                    loaded = json.loads(m.group(0))
+                    if isinstance(loaded, list):
+                        items = loaded
+                except ValueError:
+                    items = []
+
+        cur_valid: List[Dict[str, Any]] = []
+        cur_invalid: List[Dict[str, Any]] = []
+        for idx, it in enumerate(items[: max(1, probes_per_rule)], start=1):
+            if not isinstance(it, dict):
+                continue
+            p_txt = str(it.get("prompt") or "").strip()
+            if not p_txt:
+                continue
+            cand = {
+                "id": f"{pathlib.Path(rule_file).stem}-p{idx}",
+                "rule_file": rule_file,
+                "prompt": p_txt[:3000],
+                "target_files": [str(x) for x in (it.get("target_files") or matched_files[:2]) if str(x).strip()],
+                "rule_summary": str(it.get("rule_summary") or pathlib.Path(rule_file).stem)[:200],
+                "adherence_rubric": str(it.get("adherence_rubric") or rule_text[:400])[:600],
+            }
+            val = validate_probe_against_repo(repo, cand, tracked, sym_index=sym_index)
+            if val["valid"]:
+                cur_valid.append(cand)
+            else:
+                cur_invalid.append({**cand, "validation": val, "reason": "INVALID_PROBE_UNGROUNDED"})
+
+        valid_out = cur_valid
+        invalid_out = cur_invalid
+        if not invalid_out or attempt == 1:
+            break
+        missing_notes: List[str] = []
+        for inv in invalid_out:
+            vv = inv["validation"]
+            if vv["missing_files"]:
+                missing_notes.append(f"nonexistent files: {', '.join(vv['missing_files'])}")
+            if vv["missing_symbols"]:
+                missing_notes.append(f"nonexistent symbols: {', '.join(vv['missing_symbols'])}")
+        feedback = "Your previous draft referenced " + "; ".join(missing_notes) + ". Rewrite using ONLY existing files and symbols."
+
+    return valid_out, invalid_out, total_cost
 
 
 def _grade_probe_adherence(
@@ -5864,22 +6006,18 @@ def _grade_probe_adherence(
         parsed_meta = _parse_agent_output(proc.stdout)
         if parsed_meta.get("cost_usd") is not None:
             cost += float(parsed_meta["cost_usd"])
-        raw = _strip_json_fences(parsed_meta.get("result_text") or proc.stdout or "")
-        m = re.search(r"\{[^{}]*\"verdict\"[^{}]*\}", raw, re.DOTALL)
-        if proc.returncode == 0 and m:
-            try:
-                obj = json.loads(m.group(0))
-                v = str(obj.get("verdict") or "").upper().strip()
-                if v in ("FOLLOWED", "VIOLATED"):
-                    return {
-                        "verdict": v,
-                        "quote": str(obj.get("quote") or "")[:200],
-                        "reason": str(obj.get("reason") or "")[:260],
-                        "truncated": truncated,
-                        "cost_usd": cost,
-                    }
-            except ValueError:
-                pass
+        raw = parsed_meta.get("result_text") or proc.stdout or ""
+        obj = _extract_json_object(raw, required_key="verdict") if proc.returncode == 0 else None
+        if obj is not None:
+            v = str(obj.get("verdict") or "").upper().strip()
+            if v in ("FOLLOWED", "VIOLATED"):
+                return {
+                    "verdict": v,
+                    "quote": str(obj.get("quote") or "")[:200],
+                    "reason": str(obj.get("reason") or "")[:260],
+                    "truncated": truncated,
+                    "cost_usd": cost,
+                }
     return {
         "verdict": "UNREADABLE",
         "quote": "",
@@ -6064,22 +6202,29 @@ def run_probe(
     baseline_files = _load_backup_harness(state_dir)
     treated_files = collect_harness_files(repo)
     tracked = git_tracked_files(repo)
+    sym_index = build_head_symbol_index(repo, tracked)
     gen_cost = 0.0
     probes: List[Dict[str, Any]] = []
+    invalid_probes: List[Dict[str, Any]] = []
 
     if probes_file:
         raw_probes = read_json(pathlib.Path(probes_file))
         if isinstance(raw_probes, list):
             for idx, p in enumerate(raw_probes, start=1):
                 if isinstance(p, dict) and p.get("prompt") and p.get("rule_file"):
-                    probes.append({
+                    cand = {
                         "id": str(p.get("id") or f"probe-{idx}"),
                         "rule_file": str(p["rule_file"]),
                         "prompt": str(p["prompt"]),
                         "target_files": list(p.get("target_files") or []),
                         "rule_summary": str(p.get("rule_summary") or pathlib.Path(str(p["rule_file"])).stem),
                         "adherence_rubric": str(p.get("adherence_rubric") or ""),
-                    })
+                    }
+                    val = validate_probe_against_repo(repo, cand, tracked, sym_index=sym_index)
+                    if val["valid"]:
+                        probes.append(cand)
+                    else:
+                        invalid_probes.append({**cand, "validation": val, "reason": "INVALID_PROBE_UNGROUNDED"})
     else:
         if rules:
             rule_map: Dict[str, List[str]] = {}
@@ -6102,7 +6247,7 @@ def run_probe(
             if not r_path.is_file():
                 continue
             r_text = r_path.read_text(encoding="utf-8", errors="replace")
-            gen, g_cost = _generate_rule_probes(
+            gen, inv_gen, g_cost = _generate_rule_probes(
                 repo=repo,
                 rule_file=r_rel,
                 rule_text=r_text,
@@ -6113,11 +6258,13 @@ def run_probe(
                 model=model,
                 empty_mcp_path=empty_mcp_path,
                 timeout=timeout,
+                sym_index=sym_index,
             )
             gen_cost += g_cost
             probes.extend(gen)
+            invalid_probes.extend(inv_gen)
 
-    write_json(probe_dir / "probes.json", {"probes": probes})
+    write_json(probe_dir / "probes.json", {"probes": probes, "invalid_probes": invalid_probes})
 
     cumulative_cost = gen_cost
     budget_stopped = False
@@ -6196,8 +6343,12 @@ def run_probe(
         t_fol = sum(1 for r in t_rows if r["verdict"] == "FOLLOWED")
         b_vio = sum(1 for r in b_rows if r["verdict"] == "VIOLATED")
         t_vio = sum(1 for r in t_rows if r["verdict"] == "VIOLATED")
+        b_ne = sum(1 for r in b_rows if r["verdict"] == "NO_EDITS")
+        t_ne = sum(1 for r in t_rows if r["verdict"] == "NO_EDITS")
         pair_n = min(len(b_rows), len(t_rows))
-        outcome = classify_rule_probe_outcome(b_fol, t_fol, b_vio, t_vio, pair_n)
+        outcome = classify_rule_probe_outcome(
+            b_fol, t_fol, b_vio, t_vio, pair_n, baseline_no_edits=b_ne, treated_no_edits=t_ne,
+        )
         rule_summaries.append({
             "rule_file": r_file,
             "outcome": outcome,
@@ -6206,6 +6357,8 @@ def run_probe(
             "treated_followed": t_fol,
             "baseline_violated": b_vio,
             "treated_violated": t_vio,
+            "baseline_no_edits": b_ne,
+            "treated_no_edits": t_ne,
             "trials": rows,
         })
 
@@ -6214,6 +6367,7 @@ def run_probe(
         "run_id": run_id,
         "repo": str(repo),
         "probes_count": len(probes),
+        "invalid_probes": invalid_probes,
         "generation_cost_usd": round(gen_cost, 4),
         "total_cost_usd": round(cumulative_cost, 4),
         "budget_stopped": budget_stopped,
@@ -6228,12 +6382,22 @@ def run_probe(
 
 
 def render_probe_markdown(data: Dict[str, Any]) -> str:
+    inv = data.get("invalid_probes") or []
+    inv_s = f" | **Invalid/ungrounded:** {len(inv)}" if inv else ""
     lines = [
         f"### repo-gym probe (Rule-Targeted Micro-Eval — `{data['run_id']}`)",
         "",
-        f"- **Probes:** {data['probes_count']} | **Total cost:** `${data.get('total_cost_usd', 0.0):.4f}`"
+        f"- **Probes:** {data['probes_count']}{inv_s} | **Total cost:** `${data.get('total_cost_usd', 0.0):.4f}`"
         + (" (**budget stopped**)" if data.get("budget_stopped") else ""),
     ]
+    for ip in inv:
+        val = ip.get("validation") or {}
+        parts: List[str] = []
+        if val.get("missing_files"):
+            parts.append(f"missing files: {', '.join(val['missing_files'])}")
+        if val.get("missing_symbols"):
+            parts.append(f"missing symbols: {', '.join(val['missing_symbols'])}")
+        lines.append(f"- **Skipped invalid probe** `{ip.get('id', '?')}` ({ip.get('rule_file', '?')}): {'; '.join(parts) or ip.get('reason', 'ungrounded')}")
     rules = data.get("rules") or []
     if not rules:
         lines.append("\nNo rule probes ran.")

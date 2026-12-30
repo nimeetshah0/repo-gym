@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.7.0", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.7.1", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -1743,6 +1743,136 @@ class TestV050Features(unittest.TestCase):
             md = repo_gym.render_probe_markdown(res)
             self.assertIn("PRUNE_REDUNDANT", md)
             self.assertIn("REWRITE_INEFFECTIVE", md)
+
+    def test_v071_json_extractor_handles_braces_in_quotes_and_unreadable_fairness(self) -> None:
+        # 1. Blind review JSON with {} inside quoted code
+        rev_stdout = json.dumps({
+            "type": "result",
+            "num_turns": 1,
+            "result": 'Here is my verdict:\n{"winner": "B", "reason": "Uses safe destructuring `const { email, ...rest } = user;` and handles {:ok, val}"}\n',
+        })
+        parsed_rev = repo_gym._parse_review_json(rev_stdout)
+        self.assertTrue(parsed_rev["readable"])
+        self.assertEqual(parsed_rev["winner"], "B")
+        self.assertIn("{ email, ...rest }", parsed_rev["reason"])
+
+        # 2. Probe adherence grader with {} inside verbatim diff quote
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            state_dir.mkdir()
+            empty_mcp = state_dir / "empty_mcp.json"
+            empty_mcp.write_text('{"mcpServers":{}}\n', encoding="utf-8")
+
+            mock_brace_judge = pathlib.Path(tmp) / "mock_brace_judge.py"
+            mock_brace_judge.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "inner = json.dumps({'verdict': 'FOLLOWED', 'quote': 'const { email } = sanitize(user);', 'reason': 'Returned {:ok, masked}'})\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result': '```json\\n' + inner + '\\n```'}))\n",
+                encoding="utf-8",
+            )
+            mock_brace_judge.chmod(0o755)
+
+            grade = repo_gym._grade_probe_adherence(
+                repo=repo,
+                probe={"prompt": "log user", "adherence_rubric": "mask email"},
+                diff_text="+ const { email } = sanitize(user);\n",
+                files_edited=["src/a.ts"],
+                claude_cmd=str(mock_brace_judge),
+                model=None,
+                empty_mcp_path=empty_mcp,
+                timeout=30,
+            )
+            self.assertEqual(grade["verdict"], "FOLLOWED")
+            self.assertIn("{ email }", grade["quote"])
+
+            # 3. Fairness check returns UNREADABLE (NOT FAIR!) and does NOT cache it
+            mock_unred = pathlib.Path(tmp) / "mock_unred.py"
+            mock_unred.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':'garbled non-json response'}))\n",
+                encoding="utf-8",
+            )
+            mock_unred.chmod(0o755)
+
+            fc = repo_gym._check_task_fairness(
+                repo=repo,
+                state_dir=state_dir,
+                task={"id": "t1", "prompt": "do x", "test_patch_sha256": "abc"},
+                prompt_style="pr",
+                claude_cmd=str(mock_unred),
+                model=None,
+                empty_mcp_path=empty_mcp,
+                timeout=30,
+            )
+            self.assertEqual(fc["verdict"], "UNREADABLE")
+            self.assertAlmostEqual(fc["cost_usd"], 0.02, places=4)
+            self.assertFalse((state_dir / "fairness_cache.json").exists())
+
+    def test_v071_probe_validates_repo_refs_and_flags_no_edit_as_invalid_probe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "src").mkdir()
+            (repo / ".claude" / "rules").mkdir(parents=True)
+            (repo / "src" / "real.py").write_text("def real_fn():\n    return 1\n", encoding="utf-8")
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            (repo / ".claude" / "rules" / "r1.md").write_text("---\npaths:\n  - src/**\n---\nCheck real_fn.\n", encoding="utf-8")
+
+            tracked = repo_gym.git_tracked_files(repo)
+            sym_idx = repo_gym.build_head_symbol_index(repo, tracked)
+            v_bad = repo_gym.validate_probe_against_repo(
+                repo,
+                {"prompt": "Update `missing_fn()` in `src/ghost.py`.", "target_files": ["src/ghost.py"]},
+                tracked,
+                sym_index=sym_idx,
+            )
+            self.assertFalse(v_bad["valid"])
+            self.assertIn("src/ghost.py", v_bad["missing_files"])
+            self.assertIn("missing_fn", v_bad["missing_symbols"])
+
+            probes_file = pathlib.Path(tmp) / "probes.json"
+            probes_file.write_text(json.dumps([
+                {"id": "p-ghost", "rule_file": ".claude/rules/r1.md", "prompt": "Edit `src/ghost.py`.", "target_files": ["src/ghost.py"], "adherence_rubric": "x"},
+                {"id": "p-noedit", "rule_file": ".claude/rules/r1.md", "prompt": "Inspect `real_fn()` in `src/real.py`.", "target_files": ["src/real.py"], "adherence_rubric": "x"},
+            ]), encoding="utf-8")
+
+            # Mock agent makes 0 edits on p-noedit
+            mock_noop = pathlib.Path(tmp) / "mock_noop.py"
+            mock_noop.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':'nothing to change'}))\n",
+                encoding="utf-8",
+            )
+            mock_noop.chmod(0o755)
+
+            res = repo_gym.run_probe(
+                repo=repo,
+                state_dir=state_dir,
+                probes_file=str(probes_file),
+                workers=1,
+                claude_cmd=str(mock_noop),
+            )
+            self.assertEqual(res["probes_count"], 1)
+            self.assertEqual(len(res["invalid_probes"]), 1)
+            self.assertEqual(res["invalid_probes"][0]["id"], "p-ghost")
+            self.assertEqual(res["rules"][0]["outcome"], "INVALID_PROBE")
+            self.assertEqual(res["rules"][0]["baseline_no_edits"], 1)
+            self.assertEqual(res["rules"][0]["treated_no_edits"], 1)
+            md = repo_gym.render_probe_markdown(res)
+            self.assertIn("INVALID_PROBE", md)
+            self.assertIn("p-ghost", md)
 
 
 if __name__ == "__main__":
