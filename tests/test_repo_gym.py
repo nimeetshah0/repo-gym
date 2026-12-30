@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.7.1", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.7.2", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -1873,6 +1873,184 @@ class TestV050Features(unittest.TestCase):
             md = repo_gym.render_probe_markdown(res)
             self.assertIn("INVALID_PROBE", md)
             self.assertIn("p-ghost", md)
+
+    def test_v072_actual_rule_loads_vs_static_path_coverage(self) -> None:
+        wt = pathlib.Path("/tmp/fake-wt")
+        stream = "\n".join([
+            json.dumps({"type": "system", "subtype": "init", "rules": [".claude/rules/billing.md"]}),
+            json.dumps({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Read", "input": {"file_path": "/tmp/fake-wt/src/orders.py"}},
+            ]}}),
+            json.dumps({"type": "result", "num_turns": 1, "total_cost_usd": 0.01, "result": "done"}),
+        ])
+        parsed = repo_gym._parse_agent_output(stream, wt_path=wt)
+        self.assertEqual(parsed["accessed_files"], ["src/orders.py"])
+        self.assertEqual(parsed["explicit_rules_loaded"], [".claude/rules/billing.md"])
+
+        harness = {
+            ".claude/rules/billing.md": b"---\npaths:\n  - src/billing.py\n---\nCheck fee.\n",
+            ".claude/rules/orders.md": b"---\npaths:\n  - src/orders.py\n---\nCheck orders.\n",
+            ".claude/rules/unused.md": b"---\npaths:\n  - src/unused.py\n---\nNever hit.\n",
+        }
+        loaded = repo_gym._detect_loaded_rules(
+            harness,
+            parsed["explicit_rules_loaded"],
+            parsed["accessed_files"],
+            edited_files=[],
+        )
+        self.assertEqual(loaded["rules_loaded"], [".claude/rules/billing.md", ".claude/rules/orders.md"])
+        self.assertEqual(loaded["rules_loaded_explicit"], [".claude/rules/billing.md"])
+        self.assertEqual(loaded["rules_loaded_triggered"], [".claude/rules/orders.md"])
+
+        cov = repo_gym._compute_rule_coverage(
+            validated=[("Task 1", {"prod_files": ["src/unused.py", "src/orders.py"]})],
+            rule_globs={
+                ".claude/rules/orders.md": ["src/orders.py"],
+                ".claude/rules/unused.md": ["src/unused.py"],
+            },
+            results=[{
+                "id": "t1",
+                "treated": {"trials": [{"rules_loaded": [".claude/rules/orders.md"], "rules_loaded_explicit": []}]},
+            }],
+        )
+        # Static path match says 1 for unused.md, but actual runtime load says 0!
+        self.assertEqual(cov["per_rule"][".claude/rules/unused.md"], 1)
+        self.assertEqual(cov["actual_per_rule"][".claude/rules/unused.md"], 0)
+        self.assertEqual(cov["actual_per_rule"][".claude/rules/orders.md"], 1)
+        self.assertEqual(cov["never_loaded_rules"], [".claude/rules/unused.md"])
+
+    def test_v072_rule_conflict_detection_surfaces_even_when_tests_pass(self) -> None:
+        self.assertEqual(
+            repo_gym._extract_rule_conflicts(["All tests passed cleanly. Updated src/app.py."]),
+            [],
+        )
+        conflicts = repo_gym._extract_rule_conflicts([
+            "Note: .claude/rules/billing.md contradicts AGENTS.md on transaction boundaries."
+        ])
+        self.assertEqual(len(conflicts), 1)
+        self.assertIn("contradicts AGENTS.md", conflicts[0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / ".claude" / "rules").mkdir(parents=True)
+            (repo / "src" / "app.py").write_text("def val():\n    return 0\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(val(), 0)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+            (repo / "src" / "app.py").write_text("def val():\n    return 1\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(val(), 1)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "fix: val returns 1", "2026-01-02T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            repo_gym.main(["mine", "--repo", str(repo), "--state-dir", str(state_dir), "--source", "git", "--holdout-count", "1"])
+            (repo / ".claude" / "rules" / "app.md").write_text("---\npaths:\n  - src/app.py\n---\nReturn 1.\n", encoding="utf-8")
+
+            mock_claude = pathlib.Path(tmp) / "mock_conflict.py"
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "sys.stdin.read()\n"
+                "pathlib.Path('src/app.py').write_text('def val():\\n    return 1\\n')\n"
+                "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Edit','input':{'file_path':'src/app.py'}}]}}))\n"
+                "if pathlib.Path('.claude/rules/app.md').exists():\n"
+                "    print(json.dumps({'type':'assistant','message':{'content':[{'type':'text','text':'Warning: .claude/rules/app.md conflicts with AGENTS.md about return values.'}]}}))\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':'done'}))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            rc = repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest {{test_files}}",
+                "--claude-cmd", str(mock_claude),
+                "--limit", "1", "--trials", "1", "--json",
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep["scorecard"]["treated_trial_passes"], 1)
+            self.assertEqual(rep["scorecard"]["rule_conflict_trials"], 1)
+            self.assertEqual(len(rep["rule_conflicts"]), 1)
+            self.assertEqual(rep["rule_coverage"]["actual_per_rule"][".claude/rules/app.md"], 1)
+            md = repo_gym.render_scorecard_markdown(rep)
+            self.assertIn("Rule Conflicts Reported by Agent", md)
+            self.assertIn("actually loaded a changed rule", md)
+
+    def test_v072_no_harm_mode_keeps_baseline_always_pass_tasks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            (repo / "src" / "app.py").write_text("def val():\n    return 0\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(val(), 0)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+            (repo / "src" / "app.py").write_text("def val():\n    return 7\n", encoding="utf-8")
+            (repo / "tests" / "test_app.py").write_text(
+                "import unittest\nfrom src.app import val\nclass T(unittest.TestCase):\n    def test_v(self): self.assertEqual(val(), 7)\n",
+                encoding="utf-8",
+            )
+            _commit(repo, "fix: val returns 7", "2026-01-02T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            repo_gym.main(["mine", "--repo", str(repo), "--state-dir", str(state_dir), "--source", "git", "--holdout-count", "1"])
+            (repo / "CLAUDE.md").write_text("Bad rule: return 99.\n", encoding="utf-8")
+
+            mock_reg = pathlib.Path(tmp) / "mock_reg.py"
+            mock_reg.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "sys.stdin.read()\n"
+                "if pathlib.Path('CLAUDE.md').exists():\n"
+                "    pathlib.Path('src/app.py').write_text('def val():\\n    return 99\\n')\n"
+                "else:\n"
+                "    pathlib.Path('src/app.py').write_text('def val():\\n    return 7\\n')\n"
+                "print(json.dumps({'type':'assistant','message':{'content':[{'type':'tool_use','name':'Edit','input':{'file_path':'src/app.py'}}]}}))\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':'ok'}))\n",
+                encoding="utf-8",
+            )
+            mock_reg.chmod(0o755)
+
+            # Default mode skips 2/2 baseline always-pass
+            repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest {{test_files}}",
+                "--claude-cmd", str(mock_reg),
+                "--limit", "1", "--trials", "1", "--calibrate-baseline", "2", "--json",
+            ])
+            rep_def = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_def["scorecard"]["validated_count"], 0)
+            self.assertEqual(rep_def["skipped"][0]["reason"], "SKIPPED_SATURATED_ALWAYS_PASS")
+
+            # --no-harm keeps the 2/2 baseline task and catches the regression!
+            repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest {{test_files}}",
+                "--claude-cmd", str(mock_reg),
+                "--limit", "1", "--trials", "1", "--calibrate-baseline", "2", "--no-harm", "--json",
+            ])
+            rep_nh = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            self.assertTrue(rep_nh["no_harm"])
+            self.assertEqual(rep_nh["scorecard"]["validated_count"], 1)
+            self.assertEqual(rep_nh["scorecard"]["baseline_trial_passes"], 1)
+            self.assertEqual(rep_nh["scorecard"]["treated_trial_passes"], 0)
+            self.assertEqual(rep_nh["scorecard"]["regressed_by_harness"], 1)
+            md_nh = repo_gym.render_scorecard_markdown(rep_nh)
+            self.assertIn("no-harm", md_nh)
 
 
 if __name__ == "__main__":

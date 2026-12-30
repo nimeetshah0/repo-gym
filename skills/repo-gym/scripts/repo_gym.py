@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.7.1"
+VERSION = "0.7.2"
 
 _GIT_WORKTREE_LOCK = threading.Lock()
 
@@ -989,6 +989,7 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     always_fail_tasks = 0
     zero_edit_tasks = 0
     zero_edit_trials = 0
+    rule_conflict_trials = 0
 
     b_turns: List[float] = []
     t_turns: List[float] = []
@@ -1016,6 +1017,8 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         for bt in b_trials:
             if "files_edited" in bt and not bt.get("files_edited"):
                 zero_edit_trials += 1
+            if bt.get("rule_conflicts"):
+                rule_conflict_trials += 1
             tm = _turn_metric(bt)
             if tm is not None:
                 b_turns.append(tm)
@@ -1033,6 +1036,8 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         for tt in t_trials:
             if "files_edited" in tt and not tt.get("files_edited"):
                 zero_edit_trials += 1
+            if tt.get("rule_conflicts"):
+                rule_conflict_trials += 1
             tm = _turn_metric(tt)
             if tm is not None:
                 t_turns.append(tm)
@@ -1203,6 +1208,7 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "always_fail_tasks": always_fail_tasks,
         "zero_edit_tasks": zero_edit_tasks,
         "zero_edit_trials": zero_edit_trials,
+        "rule_conflict_trials": rule_conflict_trials,
         "discriminating_tasks": discriminating_tasks,
         "mean_baseline_task_pass_rate": mean_b_task_rate,
         "mean_treated_task_pass_rate": mean_t_task_rate,
@@ -3095,7 +3101,123 @@ def _restore_test_files(sandbox: pathlib.Path, task: Dict[str, Any]) -> None:
                 target.unlink()
 
 
-def _parse_agent_output(stdout: str) -> Dict[str, Any]:
+_RULE_PATH_MENTION_RE = re.compile(r"\.claude/rules/[A-Za-z0-9._/-]+\.md")
+_FILE_ACCESS_TOOLS = frozenset({"Read", "Edit", "Write", "MultiEdit", "NotebookEdit"})
+_CONFLICT_TERM_RE = re.compile(
+    r"\b(?:conflict(?:s|ing|ed)?|contradict(?:s|ing|ed|ion)?|inconsisten(?:t|cy)|"
+    r"mismatch(?:es|ed)?|disagree(?:s|d)?|clash(?:es|ing)?|mutually\s+exclusive|"
+    r"incompatible|contrary\s+to|outdated\s+rule|stale\s+rule|incorrect\s+rule)\b",
+    re.IGNORECASE,
+)
+_RULE_REF_RE = re.compile(
+    r"(?:\.claude/rules/|\bCLAUDE\.md\b|\bAGENTS\.md\b|\brules?\b|\bguidelines?\b|\binstructions?\b|\bharness\b)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_repo_rel_path(raw_path: str, wt_path: Optional[pathlib.Path] = None) -> Optional[str]:
+    text = str(raw_path or "").strip()
+    if not text:
+        return None
+    norm = text.replace("\\", "/")
+    if wt_path is not None:
+        try:
+            rel = pathlib.Path(text).resolve().relative_to(wt_path.resolve()).as_posix()
+            while rel.startswith("./"):
+                rel = rel[2:]
+            return rel
+        except (ValueError, OSError):
+            pass
+    if os.path.isabs(text):
+        return None
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm or None
+
+
+def _strip_dot_slash(path_str: str) -> str:
+    norm = path_str.replace("\\", "/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _detect_loaded_rules(
+    harness_files: Dict[str, bytes],
+    explicit_rules_loaded: Sequence[str],
+    accessed_files: Sequence[str],
+    edited_files: Sequence[str],
+) -> Dict[str, List[str]]:
+    """Determine which .claude/rules/*.md actually loaded (explicit, unconditional, or triggered)."""
+    explicit_set = {_strip_dot_slash(p) for p in (explicit_rules_loaded or []) if p}
+    touched_files = sorted({_strip_dot_slash(p) for p in list(accessed_files) + list(edited_files) if p})
+    explicit_out: List[str] = []
+    uncond_out: List[str] = []
+    triggered_out: List[str] = []
+
+    for rel, raw in sorted(harness_files.items()):
+        if not (rel.startswith(HARNESS_RULE_GLOB + "/") and rel.endswith(".md")):
+            continue
+        if rel in explicit_set:
+            explicit_out.append(rel)
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        fm, _body, err = parse_simple_frontmatter(text)
+        if err:
+            continue
+        if not fm or "paths" not in fm:
+            uncond_out.append(rel)
+            continue
+        raw_pats = fm["paths"]
+        pats = [raw_pats] if isinstance(raw_pats, str) else [str(p) for p in raw_pats]
+        if touched_files and any(glob_matches_any(p, touched_files) for p in pats):
+            triggered_out.append(rel)
+
+    all_loaded = sorted(set(explicit_out) | set(uncond_out) | set(triggered_out))
+    return {
+        "rules_loaded": all_loaded,
+        "rules_loaded_explicit": sorted(explicit_out),
+        "rules_loaded_unconditional": sorted(uncond_out),
+        "rules_loaded_triggered": sorted(triggered_out),
+    }
+
+
+def _extract_rule_conflicts(
+    texts: Sequence[str],
+    harness_files: Optional[Dict[str, bytes]] = None,
+) -> List[str]:
+    """Surface sentences where the agent reported a conflict/contradiction involving harness rules."""
+    rule_stems: Set[str] = set()
+    for rel in (harness_files or {}).keys():
+        if rel.startswith(HARNESS_RULE_GLOB + "/") and rel.endswith(".md"):
+            stem = pathlib.Path(rel).stem.lower()
+            if len(stem) >= 4:
+                rule_stems.add(stem)
+
+    found: List[str] = []
+    seen: Set[str] = set()
+    for block in texts or []:
+        if not block:
+            continue
+        for raw_line in str(block).splitlines():
+            for sent in re.split(r"(?<=[.!?])\s+", raw_line.strip()):
+                s = " ".join(sent.split())
+                if len(s) < 12 or not _CONFLICT_TERM_RE.search(s):
+                    continue
+                low = s.lower()
+                has_ref = bool(_RULE_REF_RE.search(s)) or any(st in low for st in rule_stems)
+                if not has_ref:
+                    continue
+                excerpt = s[:240]
+                if excerpt.lower() not in seen:
+                    seen.add(excerpt.lower())
+                    found.append(excerpt)
+                    if len(found) >= 3:
+                        return found
+    return found
+
+
+def _parse_agent_output(stdout: str, wt_path: Optional[pathlib.Path] = None) -> Dict[str, Any]:
     """Parse Claude CLI stream-json (NDJSON) or single-object JSON output accurately."""
     parsed: Dict[str, Any] = {
         "num_turns": None,
@@ -3108,6 +3230,9 @@ def _parse_agent_output(stdout: str) -> Dict[str, Any]:
         "usage": None,
         "is_error": False,
         "result_text": "",
+        "accessed_files": [],
+        "explicit_rules_loaded": [],
+        "assistant_texts": [],
     }
     text = (stdout or "").strip()
     if not text:
@@ -3133,13 +3258,21 @@ def _parse_agent_output(stdout: str) -> Dict[str, Any]:
 
     if not events:
         parsed["result_text"] = text[:1000]
+        parsed["assistant_texts"] = [text[:2000]]
+        parsed["explicit_rules_loaded"] = sorted(set(_RULE_PATH_MENTION_RE.findall(text)))
         return parsed
 
     result_obj: Optional[Dict[str, Any]] = None
     assistant_turns = 0
     tool_calls = 0
+    accessed_files: Set[str] = set()
+    explicit_rules: Set[str] = set()
+    assistant_texts: List[str] = []
 
     for ev in events:
+        ev_raw = json.dumps(ev)
+        for m in _RULE_PATH_MENTION_RE.findall(ev_raw):
+            explicit_rules.add(m)
         ev_type = str(ev.get("type") or "").lower()
         if ev_type == "assistant":
             assistant_turns += 1
@@ -3147,8 +3280,22 @@ def _parse_agent_output(stdout: str) -> Dict[str, Any]:
             content = msg.get("content") if isinstance(msg.get("content"), list) else ev.get("content")
             if isinstance(content, list):
                 for block in content:
-                    if isinstance(block, dict) and block.get("type") == "tool_use":
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "tool_use":
                         tool_calls += 1
+                        tname = str(block.get("name") or "")
+                        t_in = block.get("input") if isinstance(block.get("input"), dict) else {}
+                        if tname in _FILE_ACCESS_TOOLS:
+                            fp = t_in.get("file_path") or t_in.get("path")
+                            rel = _normalize_repo_rel_path(str(fp), wt_path=wt_path) if fp else None
+                            if rel and not is_harness_path(rel):
+                                accessed_files.add(rel)
+                    elif btype == "text":
+                        txt = str(block.get("text") or "").strip()
+                        if txt:
+                            assistant_texts.append(txt[:2000])
         elif ev_type == "result":
             result_obj = ev
 
@@ -3168,7 +3315,10 @@ def _parse_agent_output(stdout: str) -> Dict[str, Any]:
         parsed["duration_ms"] = result_obj.get("duration_ms")
         parsed["usage"] = result_obj.get("usage")
         parsed["is_error"] = bool(result_obj.get("is_error", False))
-        parsed["result_text"] = str(result_obj.get("result") or "")[:1000]
+        res_txt = str(result_obj.get("result") or "")
+        parsed["result_text"] = res_txt[:1000]
+        if res_txt.strip():
+            assistant_texts.append(res_txt[:2000])
 
     effective_turns: Optional[int] = None
     if reported_turns is not None or assistant_turns > 0:
@@ -3179,6 +3329,9 @@ def _parse_agent_output(stdout: str) -> Dict[str, Any]:
     parsed["effective_turns"] = effective_turns
     parsed["num_turns"] = effective_turns
     parsed["tool_calls"] = tool_calls
+    parsed["accessed_files"] = sorted(accessed_files)
+    parsed["explicit_rules_loaded"] = sorted(explicit_rules)
+    parsed["assistant_texts"] = assistant_texts
     return parsed
 
 
@@ -3403,7 +3556,7 @@ def _run_single_trial(
                 e_file.write_text(agent_stderr, encoding="utf-8")
                 stderr_path_str = str(e_file)
 
-        parsed = _parse_agent_output(agent_stdout)
+        parsed = _parse_agent_output(agent_stdout, wt_path=wt_path)
 
         # Capture edited files excluding overlaid harness paths
         st_proc = run_cmd(["git", "status", "--porcelain"], cwd=wt_path)
@@ -3418,6 +3571,14 @@ def _run_single_trial(
             if fpath_norm in overlaid or is_harness_path(fpath_norm):
                 continue
             edited_files.append(fpath_norm)
+
+        loaded_info = _detect_loaded_rules(
+            harness_files=harness_files,
+            explicit_rules_loaded=parsed["explicit_rules_loaded"],
+            accessed_files=parsed["accessed_files"],
+            edited_files=edited_files,
+        )
+        rule_conflicts = _extract_rule_conflicts(parsed["assistant_texts"], harness_files=harness_files)
 
         prod_set = set(task.get("prod_files") or [])
         file_recall = (
@@ -3483,6 +3644,10 @@ def _run_single_trial(
             "diff_path": diff_path_str,
             "transcript_path": transcript_path_str,
             "stderr_path": stderr_path_str,
+            "accessed_files": parsed["accessed_files"],
+            "rules_loaded": loaded_info["rules_loaded"],
+            "rules_loaded_explicit": loaded_info["rules_loaded_explicit"],
+            "rule_conflicts": rule_conflicts,
         }
     finally:
         _run_teardown(
@@ -3586,7 +3751,11 @@ def _matching_rules_for_task(task: Dict[str, Any], rule_globs: Dict[str, List[st
     return matched
 
 
-def _compute_rule_coverage(validated: Sequence[Tuple[str, Dict[str, Any]]], rule_globs: Dict[str, List[str]]) -> Dict[str, Any]:
+def _compute_rule_coverage(
+    validated: Sequence[Tuple[str, Dict[str, Any]]],
+    rule_globs: Dict[str, List[str]],
+    results: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
     per_rule: Dict[str, int] = {rel: 0 for rel in sorted(rule_globs.keys())}
     tasks_matching = 0
     for _lbl, task in validated:
@@ -3596,12 +3765,38 @@ def _compute_rule_coverage(validated: Sequence[Tuple[str, Dict[str, Any]]], rule
         for r in matched:
             per_rule[r] = per_rule.get(r, 0) + 1
     unmatched = [r for r, cnt in sorted(per_rule.items()) if cnt == 0]
-    return {
+    out: Dict[str, Any] = {
         "validated_count": len(validated),
         "tasks_matching_rules": tasks_matching,
         "per_rule": per_rule,
         "unmatched_rules": unmatched,
     }
+    if results is not None:
+        actual_per_rule: Dict[str, int] = {rel: 0 for rel in sorted(rule_globs.keys())}
+        explicit_per_rule: Dict[str, int] = {rel: 0 for rel in sorted(rule_globs.keys())}
+        treated_trials_total = 0
+        actual_trials_loaded = 0
+        for row in results:
+            t_trials = _arm_trials_list(row.get("treated"))
+            for tt in t_trials:
+                treated_trials_total += 1
+                loaded = set(tt.get("rules_loaded") or [])
+                explicit = set(tt.get("rules_loaded_explicit") or [])
+                hit_any = False
+                for rel in rule_globs.keys():
+                    if rel in loaded:
+                        actual_per_rule[rel] = actual_per_rule.get(rel, 0) + 1
+                        hit_any = True
+                    if rel in explicit:
+                        explicit_per_rule[rel] = explicit_per_rule.get(rel, 0) + 1
+                if hit_any:
+                    actual_trials_loaded += 1
+        out["treated_trials_total"] = treated_trials_total
+        out["actual_trials_loaded"] = actual_trials_loaded
+        out["actual_per_rule"] = actual_per_rule
+        out["explicit_per_rule"] = explicit_per_rule
+        out["never_loaded_rules"] = [r for r, cnt in sorted(actual_per_rule.items()) if cnt == 0]
+    return out
 
 
 def render_scorecard_markdown(report: Dict[str, Any]) -> str:
@@ -3638,10 +3833,11 @@ def render_scorecard_markdown(report: Dict[str, Any]) -> str:
     else:
         cost_str = f"`${total_cost:.4f}`"
 
+    mode_suffix = " | **Mode:** `no-harm`" if report.get("no_harm") else ""
     lines: List[str] = [
         f"### repo-gym eval Scorecard — **{sc['verdict']}**",
         "",
-        f"- **Run ID:** `{report['run_id']}` | **Isolation:** `{report.get('isolation', 'archive')}` | **Trials/task:** {report.get('trials', 1)} | **Prompt:** `{report.get('prompt_style', 'pr')}`",
+        f"- **Run ID:** `{report['run_id']}` | **Isolation:** `{report.get('isolation', 'archive')}` | **Trials/task:** {report.get('trials', 1)} | **Prompt:** `{report.get('prompt_style', 'pr')}`{mode_suffix}",
         f"- **Validated F2P tasks:** {sc['validated_count']} ({disc} discriminating, {ap} always-pass, {af} always-fail{ze_suffix}; {paired_total} paired trial(s), skipped: {len(report.get('skipped', []))})",
         f"- **Baseline fingerprint:** `{report['baseline_fingerprint'][:12]}` | **Treated fingerprint:** `{report['treated_fingerprint'][:12]}`",
         f"- **Task-level permutation p-value:** `{task_p}` (trial McNemar p=`{sc['mcnemar_p']}`) | **Total cost:** {cost_str}",
@@ -3660,11 +3856,32 @@ def render_scorecard_markdown(report: Dict[str, Any]) -> str:
     ]
     rcov = report.get("rule_coverage")
     if isinstance(rcov, dict) and rcov.get("per_rule"):
-        lines.append(f"- **Rule coverage:** {rcov.get('tasks_matching_rules', 0)}/{rcov.get('validated_count', 0)} validated task(s) touched changed `.claude/rules/*.md` files")
-        for rname, cnt in sorted((rcov.get("per_rule") or {}).items()):
-            lines.append(f"  - `{rname}`: {cnt} task(s)")
+        t_tot = int(rcov.get("treated_trials_total") or 0)
+        if t_tot > 0:
+            lines.append(
+                f"- **Rule coverage:** {rcov.get('tasks_matching_rules', 0)}/{rcov.get('validated_count', 0)} validated task(s) path-matched; "
+                f"**{rcov.get('actual_trials_loaded', 0)}/{t_tot}** treated trial(s) actually loaded a changed rule"
+            )
+            act_map = rcov.get("actual_per_rule") or {}
+            exp_map = rcov.get("explicit_per_rule") or {}
+            for rname, cnt in sorted((rcov.get("per_rule") or {}).items()):
+                ac = int(act_map.get(rname, 0))
+                ec = int(exp_map.get(rname, 0))
+                exp_s = f", {ec} explicit" if ec > 0 else ""
+                lines.append(f"  - `{rname}`: path-matched {cnt} task(s), loaded in {ac}/{t_tot} treated trial(s){exp_s}")
+            never_l = rcov.get("never_loaded_rules") or []
+            if never_l:
+                lines.append(f"  - **Warning:** Never actually loaded in any treated trial: {', '.join(f'`{r}`' for r in never_l)}")
+        else:
+            lines.append(f"- **Rule coverage:** {rcov.get('tasks_matching_rules', 0)}/{rcov.get('validated_count', 0)} validated task(s) touched changed `.claude/rules/*.md` files")
+            for rname, cnt in sorted((rcov.get("per_rule") or {}).items()):
+                lines.append(f"  - `{rname}`: {cnt} task(s)")
         if rcov.get("tasks_matching_rules", 0) == 0:
             lines.append("  - **Warning:** No evaluated task exercised the new/modified rules — this eval cannot measure them.")
+    if report.get("no_harm") and sc.get("regressed_by_harness", 0) > 0:
+        lines.append(
+            f"- **Warning (`--no-harm`):** Treated harness regressed {sc['regressed_by_harness']} trial(s) that baseline passed."
+        )
     for w_msg in report.get("warnings") or []:
         lines.append(f"- **Warning:** {w_msg}")
     for note in sc.get("notes", []):
@@ -3698,6 +3915,11 @@ def render_scorecard_markdown(report: Dict[str, Any]) -> str:
             else:
                 short_title = (r.get("title") or "")[:60]
                 lines.append(f"| `{r['id']}` | {short_title} | {bp} | {tp} |")
+
+    if report.get("rule_conflicts"):
+        lines.extend(["", "#### Rule Conflicts Reported by Agent"])
+        for cf in report["rule_conflicts"]:
+            lines.append(f"- `{cf['task']}` ({cf['arm']} t{cf['trial']}): {cf['excerpt']}")
 
     if report.get("skipped"):
         lines.extend(["", "#### Skipped During Preflight"])
@@ -3839,7 +4061,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
     transcripts_dir.mkdir(parents=True, exist_ok=True)
     cal_transcripts_dir = run_dir / "calibration_transcripts"
 
-    drop_always_pass = bool(getattr(args, "drop_always_pass", True))
+    no_harm = bool(getattr(args, "no_harm", False))
+    drop_always_pass = False if no_harm else bool(getattr(args, "drop_always_pass", True))
     drop_always_fail = bool(getattr(args, "drop_always_fail", False))
     use_fairness_check = bool(getattr(args, "fairness_check", False))
     max_cost = float(args.max_cost) if getattr(args, "max_cost", None) is not None else None
@@ -4001,14 +4224,16 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         break
                     continue
                 consecutive_no_edit_tasks = 0
-                if cal_passes == calibrate_k and drop_always_pass:
-                    log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_PASS ({cal_passes}/{calibrate_k})")
-                    skipped.append({
-                        "id": task["id"],
-                        "reason": "SKIPPED_SATURATED_ALWAYS_PASS",
-                        "detail": f"Baseline passed all {calibrate_k} calibration run(s).",
-                    })
-                    continue
+                if cal_passes == calibrate_k:
+                    if drop_always_pass:
+                        log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_PASS ({cal_passes}/{calibrate_k})")
+                        skipped.append({
+                            "id": task["id"],
+                            "reason": "SKIPPED_SATURATED_ALWAYS_PASS",
+                            "detail": f"Baseline passed all {calibrate_k} calibration run(s).",
+                        })
+                        continue
+                    log_progress(f"[calibrate] {task_label}: baseline {cal_passes}/{calibrate_k} — keeping (--no-harm check)")
                 if cal_passes == 0:
                     if drop_always_fail:
                         log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_FAIL (0/{calibrate_k})")
@@ -4119,10 +4344,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 else:
                     main_consecutive_no_edits = 0
                 verdict_lbl = "PASS" if trial_res["passed"] else "FAIL"
+                conflict_flag = " [RULE CONFLICT!]" if trial_res.get("rule_conflicts") else ""
                 cost_lbl = f"${trial_res['cost_usd']:.2f}" if trial_res.get("cost_usd") is not None else "n/a"
                 w_lbl = f" [w{wid}]" if workers > 1 else ""
                 log_progress(
-                    f"[{completed_runs}/{total_runs}]{w_lbl} {task_label} (t{t_idx}/{num_trials}) {arm}: {verdict_lbl}{no_edit_flag} | "
+                    f"[{completed_runs}/{total_runs}]{w_lbl} {task_label} (t{t_idx}/{num_trials}) {arm}: {verdict_lbl}{no_edit_flag}{conflict_flag} | "
                     f"turns={trial_res.get('effective_turns')} tools={trial_res.get('tool_calls')} "
                     f"{trial_res['duration_sec']}s {cost_lbl}"
                 )
@@ -4176,6 +4402,21 @@ def cmd_eval(args: argparse.Namespace) -> int:
             row[arm] = _aggregate_arm_trials(arm, arm_trials)
         results.append(row)
 
+    if rule_globs:
+        rule_coverage = _compute_rule_coverage(validated, rule_globs, results=results)
+    rule_conflicts_all: List[Dict[str, Any]] = []
+    for row in results:
+        lbl = str(row.get("label") or row.get("id") or "")
+        for arm_k in arms_to_run:
+            for tt in _arm_trials_list(row.get(arm_k)):
+                for excerpt in tt.get("rule_conflicts") or []:
+                    rule_conflicts_all.append({
+                        "task": lbl,
+                        "arm": arm_k,
+                        "trial": int(tt.get("trial") or 1),
+                        "excerpt": excerpt,
+                    })
+
     scorecard = compute_scorecard(results)
     eval_cost_usd = round(float(scorecard.get("total_cost_usd") or 0.0), 4)
     cal_cost_rounded = round(calibration_cost_usd, 4)
@@ -4208,10 +4449,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "calibrate_baseline": calibrate_k,
         "calibration_summary": calibration_summary,
         "fairness_check": use_fairness_check,
+        "no_harm": no_harm,
         "budget_stopped": budget_stopped,
         "max_cost_usd": max_cost,
         "warnings": eval_warnings,
         "rule_coverage": rule_coverage,
+        "rule_conflicts": rule_conflicts_all,
         "diffs_dir": str(diffs_dir),
         "transcripts_dir": str(transcripts_dir),
         "allowed_tools": allowed_tools,
@@ -4308,6 +4551,11 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
         category = "REGRESSED" if (bp and not tp) else "STILL_FAILING"
         touched = sorted(set((treat.get("files_edited") or []) + (r.get("prod_files") or [])))
         active_rules = _active_rules_for_paths(repo, touched)
+        t_conflicts: List[str] = []
+        for tt in _arm_trials_list(treat):
+            for ex in tt.get("rule_conflicts") or []:
+                if ex not in t_conflicts:
+                    t_conflicts.append(ex)
         entry: Dict[str, Any] = {
             "id": r.get("label") if redacted else r["id"],
             "category": category,
@@ -4318,6 +4566,7 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
             "baseline_recall": base.get("file_recall"),
             "treated_recall": treat.get("file_recall"),
             "active_rules": active_rules,
+            "rule_conflicts": t_conflicts,
             "treated_error_tail": (treat.get("test_log_tail") or treat.get("error") or "")[-400:],
         }
         if not redacted:
@@ -6100,7 +6349,7 @@ def _run_probe_trial(
         if a_proc.stderr.strip():
             (transcripts_dir / f"{probe['id']}-{arm_name}-t{trial_idx}.stderr.log").write_text(a_proc.stderr, encoding="utf-8")
 
-        parsed = _parse_agent_output(a_proc.stdout)
+        parsed = _parse_agent_output(a_proc.stdout, wt_path=wt_path)
         agent_cost = float(parsed.get("cost_usd") or 0.0)
 
         st_proc = run_cmd(["git", "status", "--porcelain"], cwd=wt_path)
@@ -6115,6 +6364,14 @@ def _run_probe_trial(
             if fpath_norm in overlaid or is_harness_path(fpath_norm):
                 continue
             edited_files.append(fpath_norm)
+
+        loaded_info = _detect_loaded_rules(
+            harness_files=harness_files,
+            explicit_rules_loaded=parsed["explicit_rules_loaded"],
+            accessed_files=parsed["accessed_files"],
+            edited_files=edited_files,
+        )
+        rule_conflicts = _extract_rule_conflicts(parsed["assistant_texts"], harness_files=harness_files)
 
         diff_text = _capture_sandbox_diff(wt_path, overlaid)
         diffs_dir.mkdir(parents=True, exist_ok=True)
@@ -6150,6 +6407,10 @@ def _run_probe_trial(
             "tests_passed": tests_passed,
             "diff_path": str(diff_file),
             "transcript_path": str(t_path),
+            "accessed_files": parsed["accessed_files"],
+            "rules_loaded": loaded_info["rules_loaded"],
+            "rules_loaded_explicit": loaded_info["rules_loaded_explicit"],
+            "rule_conflicts": rule_conflicts,
             "agent_cost_usd": round(agent_cost, 4),
             "judge_cost_usd": round(float(grade.get("cost_usd") or 0.0), 4),
             "cost_usd": round(agent_cost + float(grade.get("cost_usd") or 0.0), 4),
@@ -6362,12 +6623,23 @@ def run_probe(
             "trials": rows,
         })
 
+    probe_conflicts: List[Dict[str, Any]] = []
+    for tr in trial_results:
+        for ex in tr.get("rule_conflicts") or []:
+            probe_conflicts.append({
+                "probe_id": tr.get("probe_id", ""),
+                "arm": tr.get("arm", ""),
+                "trial": int(tr.get("trial") or 1),
+                "excerpt": ex,
+            })
+
     out = {
         "version": VERSION,
         "run_id": run_id,
         "repo": str(repo),
         "probes_count": len(probes),
         "invalid_probes": invalid_probes,
+        "rule_conflicts": probe_conflicts,
         "generation_cost_usd": round(gen_cost, 4),
         "total_cost_usd": round(cumulative_cost, 4),
         "budget_stopped": budget_stopped,
@@ -6411,6 +6683,10 @@ def render_probe_markdown(data: Dict[str, Any]) -> str:
         lines.append(
             f"| `{rs['rule_file']}` | **{rs['outcome']}** | {rs['baseline_followed']}/{rs['pairs']} | {rs['treated_followed']}/{rs['pairs']} |"
         )
+    if data.get("rule_conflicts"):
+        lines.extend(["", "#### Rule Conflicts Reported by Agent"])
+        for cf in data["rule_conflicts"]:
+            lines.append(f"- `{cf['probe_id']}` ({cf['arm']} t{cf['trial']}): {cf['excerpt']}")
     return "\n".join(lines)
 
 
@@ -6530,6 +6806,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--drop-always-pass", dest="drop_always_pass", action="store_true", default=True, help="Skip tasks where baseline passed K/K calibration runs (default: on).")
     p_eval.add_argument("--no-drop-always-pass", dest="drop_always_pass", action="store_false")
     p_eval.add_argument("--drop-always-fail", action="store_true", help="Also skip tasks where baseline failed 0/K calibration runs (default: off — keeps tasks only new rules may solve).")
+    p_eval.add_argument("--no-harm", action="store_true", help="Non-regression check: keep tasks where baseline passed K/K calibration runs so harm/regressions are detected.")
     p_eval.add_argument("--fairness-check", action="store_true", help="Run cached LLM fairness check before replaying each holdout task.")
     p_eval.add_argument("--max-cost", type=float, default=None, help="Stop cleanly when cumulative cost (USD) reaches this limit (resumable via --resume latest).")
     p_eval.add_argument("--fail-fast-setup", dest="fail_fast_setup", action="store_true", default=True, help="Stop calibration early after 3 consecutive zero-edit tasks.")
