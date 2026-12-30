@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.5.1", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.6.0", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -1408,6 +1408,134 @@ class TestV050Features(unittest.TestCase):
         self.assertIn("...(truncated)", truncated)
         custom = repo_gym.sanitize_prompt("Custom limit", long_body, style="ticket", max_body_chars=4000)
         self.assertNotIn("...(truncated)", custom)
+
+    def test_v060_blind_review_multi_vote_position_swapped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            run_dir = state_dir / "runs" / "r1"
+            diffs_dir = run_dir / "diffs"
+            repo.mkdir()
+            diffs_dir.mkdir(parents=True)
+            b_diff = diffs_dir / "b.diff"
+            t_diff = diffs_dir / "t.diff"
+            b_diff.write_text("+ return 0\n", encoding="utf-8")
+            t_diff.write_text("+ return x * 2\n", encoding="utf-8")
+            rep = {
+                "run_id": "r1",
+                "results": [{
+                    "id": "t1",
+                    "label": "Task 1",
+                    "baseline": {"passed": False, "trials": [{"diff_path": str(b_diff)}]},
+                    "treated": {"passed": True, "trials": [{"diff_path": str(t_diff)}]},
+                }],
+            }
+            (run_dir / "report_unredacted.json").write_text(json.dumps(rep), encoding="utf-8")
+
+            # Position-biased judge (always picks A) => inconsistent across swapped votes
+            biased_claude = pathlib.Path(tmp) / "biased_claude.py"
+            biased_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.02,'result':json.dumps({'winner':'A','reason':'Always picks first'})}))\n",
+                encoding="utf-8",
+            )
+            biased_claude.chmod(0o755)
+
+            rev_b = repo_gym.run_blind_review(repo, state_dir, run_id="r1", claude_cmd=str(biased_claude), votes=3, workers=2)
+            self.assertEqual(rev_b["votes_per_pair"], 3)
+            self.assertAlmostEqual(rev_b["total_cost_usd"], 0.06, places=4)
+            self.assertFalse(rev_b["pairs"][0]["position_consistent"])
+            self.assertEqual(rev_b["pairs"][0]["votes_treated"] + rev_b["pairs"][0]["votes_baseline"], 3)
+
+            # Content-based judge => 3/3 unanimous TREATED with position_consistent=True
+            good_claude = pathlib.Path(tmp) / "good_claude.py"
+            good_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "a_part = prompt.split('--- SOLUTION B ---')[0]\n"
+                "w = 'A' if 'return x * 2' in a_part else 'B'\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps({'winner':w,'reason':'Doubles fee correctly'})}))\n",
+                encoding="utf-8",
+            )
+            good_claude.chmod(0o755)
+
+            rev_g = repo_gym.run_blind_review(repo, state_dir, run_id="r1", claude_cmd=str(good_claude), votes=3, workers=3)
+            self.assertEqual(rev_g["treated_wins"], 1)
+            self.assertEqual(rev_g["baseline_wins"], 0)
+            self.assertTrue(rev_g["pairs"][0]["position_consistent"])
+            self.assertEqual(rev_g["pairs"][0]["votes_treated"], 3)
+            self.assertIn("3/3 votes", repo_gym.render_blind_review_markdown(rev_g))
+
+    def test_v060_synthesize_dual_prompt_nudge_bloat_and_rare_critical_rescue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            state_dir.mkdir(parents=True)
+            _git(repo, "init")
+            (repo / "src").mkdir()
+            (repo / "src" / "billing.py").write_text("def charge_order(order_id):\n    return order_id\n", encoding="utf-8")
+            (repo / "CLAUDE.md").write_text("# Existing Harness\nRun pytest.\n", encoding="utf-8")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+
+            (state_dir / "train_digest.md").write_text("# Digest\n- Billing orders require skip_webhooks guard.\n", encoding="utf-8")
+            # Holdout exists on disk but synthesize must NEVER need/read it
+            (state_dir / "holdout.json").write_text("{invalid-json-must-not-be-read", encoding="utf-8")
+
+            mock_claude = pathlib.Path(tmp) / "mock_synth.py"
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'RARE + CRITICAL repository rule candidates' in prompt:\n"
+                "    out = [{'id': 'R01', 'verdict': 'keep', 'reason': 'Confirmed hook exists'},\n"
+                "           {'id': 'R02', 'verdict': 'keep', 'reason': 'Confirmed hook exists'},\n"
+                "           {'id': 'R03', 'verdict': 'keep', 'reason': 'Confirmed hook exists'},\n"
+                "           {'id': 'R04', 'verdict': 'keep', 'reason': 'Confirmed hook exists'}]\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps(out)}))\n"
+                "    sys.exit(0)\n"
+                "rules = [\n"
+                "    {'title': 'Wrap charge_order in transaction', 'rule': 'Call `charge_order()` inside DB transaction.', 'paths': ['src/billing.py'], 'symbols': ['charge_order'], 'severity': 'critical', 'evidence': '4 PRs'},\n"
+                "]\n"
+                "if '## Existing Harness' in prompt:\n"
+                "    rules.append({'title': 'Add docstrings everywhere', 'rule': 'Add docstrings to all helper functions.', 'paths': ['src/billing.py'], 'severity': 'minor', 'evidence': 'style'})\n"
+                "if 'slice 1/' in prompt:\n"
+                "    rules.append({'title': 'Pass skip_webhooks in background billing updates', 'rule': 'Pass skip_webhooks=True when background workers update orders in `src/billing.py`.', 'paths': ['src/billing.py'], 'severity': 'critical', 'evidence': 'incident'})\n"
+                "    rules.append({'title': 'Avoid deleted ghost module', 'rule': 'Never import `src/deleted_ghost.py`.', 'paths': ['src/deleted_ghost.py'], 'severity': 'important', 'evidence': 'old PR'})\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.05,'result':json.dumps(rules)}))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            res = repo_gym.run_synthesize(
+                repo=repo,
+                state_dir=state_dir,
+                trees=4,
+                workers=2,
+                mode="dual",
+                claude_cmd=str(mock_claude),
+                check_rare=True,
+            )
+            self.assertEqual(res["trees_valid"], 4)
+            self.assertEqual(res["total_from_scratch"], 2)
+            self.assertEqual(res["total_review"], 2)
+            by_title = {c["title"]: c for c in res["clusters"]}
+            self.assertEqual(by_title["Wrap charge_order in transaction"]["recommendation"], "CORE_ADD")
+            self.assertEqual(by_title["Wrap charge_order in transaction"]["support_count"], 4)
+            self.assertEqual(by_title["Add docstrings everywhere"]["recommendation"], "DROP_NUDGE_BLOAT")
+            self.assertEqual(by_title["Add docstrings everywhere"]["from_scratch_count"], 0)
+            self.assertEqual(by_title["Pass skip_webhooks in background billing updates"]["recommendation"], "KEEP_RARE_CRITICAL")
+            self.assertEqual(by_title["Pass skip_webhooks in background billing updates"]["checker_verdict"], "kept")
+            self.assertEqual(by_title["Avoid deleted ghost module"]["recommendation"], "DROP_STALE")
+            self.assertTrue((state_dir / "synthesis" / "report.json").is_file())
+            self.assertTrue((state_dir / "synthesis" / "shortlist.md").is_file())
+            self.assertGreater(res["total_cost_usd"], 0.2)
+            md = repo_gym.render_synthesis_markdown(res)
+            self.assertIn("KEEP_RARE_CRITICAL", md)
+            self.assertIn("DROP_NUDGE_BLOAT", md)
 
 
 if __name__ == "__main__":

@@ -24,8 +24,8 @@ The user only needs to type `/repo-gym` (or `/repo-gym /path/to/learnings`) — 
 
 1. Run `doctor` + `snapshot`, discover and verify the fastest single-file test command (plus `--setup-cmd` / `--teardown-cmd` if deps or test DBs need setup/cleanup).
 2. Auto-size `mine`: use `--days 180 --limit 1500 --holdout-count 20` on large active repos (GraphQL pagination avoids Search's 1,000-PR cap), or `--limit 80 --holdout-count 10` on smaller repos; pass `--learnings-dir` if the user supplied a folder path.
-3. Author concise `CLAUDE.md` / `.claude/rules/*.md` from `train_digest.md`, and pass `audit-harness --strict --strict-symbols` (fixing any stale paths/symbols against `HEAD`). Only add a `repo-gym guide` pointer to `CLAUDE.md` as an **optional** note (teammates without the plugin won't have it).
-4. Run `eval` with `--prompt-style ticket --skip-underspecified --prefer-rule-covered --calibrate-baseline 2 --workers 2` (or `4` when safe without shared DB contention, `1` otherwise), resuming with `--resume latest` if interrupted. Every run's diff is saved under `runs/<run_id>/diffs/` automatically; run `repo-gym review` for blind A/B code quality comparison on rules that unit tests don't assert.
+3. Run `repo-gym synthesize --repo . --trees 6 --workers 3 --markdown` (dual `from-scratch` vs `review` forest over `train_digest.md` with Agreement × Severity ranking, nudge-bloat drop, and live `HEAD` verification of rare+critical traps), then author concise `CLAUDE.md` / `.claude/rules/*.md` from the shortlist and pass `audit-harness --strict --strict-symbols` (fixing any stale paths/symbols against `HEAD`). Only add a `repo-gym guide` pointer to `CLAUDE.md` as an **optional** note (teammates without the plugin won't have it).
+4. Run `eval` with `--prompt-style ticket --skip-underspecified --prefer-rule-covered --calibrate-baseline 2 --workers 2` (or `4` when safe without shared DB contention, `1` otherwise), resuming with `--resume latest` if interrupted. Every run's diff is saved under `runs/<run_id>/diffs/` automatically; run `repo-gym review --votes 3` for multi-vote position-swapped blind A/B code quality comparison on rules that unit tests don't assert.
 5. Act on the verdict automatically (keep `IMPROVED`, report `NO_DETECTABLE_DIFFERENCE` honestly, at most 1 pruning retry on `REGRESSED`/`NO_DETECTABLE_DIFFERENCE`, auto-rollback if still `REGRESSED`) and present the concise scorecard + rule coverage report.
 
 ---
@@ -88,8 +88,8 @@ Run the isolated evaluation comparing Arm A (`baseline` from snapshot) vs. Arm B
 repo-gym eval --repo . --test-cmd "<verified-cmd>" [--setup-cmd "<cmd>"] [--teardown-cmd "<cmd>"] \
   --limit 5 --trials 2 --workers 2 --prompt-style ticket --skip-underspecified \
   --calibrate-baseline 2 --max-turns 40 --markdown
-# Optional blind A/B diff review of saved patches:
-repo-gym review --repo . --markdown
+# Optional multi-vote position-swapped blind A/B diff review of saved patches:
+repo-gym review --repo . --votes 3 --markdown
 # Resume an interrupted run cleanly from partial.jsonl:
 repo-gym eval --repo . --test-cmd "<verified-cmd>" --resume latest --workers 2 --markdown
 ```

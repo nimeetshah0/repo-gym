@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.5.1"
+VERSION = "0.6.0"
 
 _GIT_WORKTREE_LOCK = threading.Lock()
 
@@ -4223,6 +4223,75 @@ def _parse_review_json(raw_stdout: str) -> Dict[str, Any]:
     return {"winner": "TIE", "reason": "Could not parse reviewer verdict"}
 
 
+def _detect_cli_providers(claude_cmd: str = "claude") -> Dict[str, Optional[str]]:
+    """Detect available CLI model providers (claude, codex, gemini)."""
+    claude_path = shutil.which(claude_cmd)
+    if not claude_path and pathlib.Path(claude_cmd).is_file():
+        claude_path = str(pathlib.Path(claude_cmd).resolve())
+    return {
+        "claude": claude_path,
+        "codex": shutil.which("codex"),
+        "gemini": shutil.which("gemini"),
+    }
+
+
+def _resolve_provider_slots(
+    count: int,
+    claude_cmd: str = "claude",
+    providers: Optional[Sequence[str]] = None,
+) -> List[Tuple[str, str]]:
+    """Resolve a round-robin list of (provider_name, binary_path) slots."""
+    total = max(1, int(count))
+    if not providers:
+        return [("claude", claude_cmd)] * total
+    avail = _detect_cli_providers(claude_cmd=claude_cmd)
+    req = [p.strip().lower() for p in providers if p and p.strip()]
+    if "auto" in req or "all" in req:
+        active = [(p, str(avail[p])) for p in ("claude", "codex", "gemini") if avail.get(p)]
+    else:
+        active = [(p, str(avail[p])) for p in req if avail.get(p)]
+    if not active:
+        return [("claude", claude_cmd)] * total
+    return [active[i % len(active)] for i in range(total)]
+
+
+def _run_prompt_with_provider(
+    provider: str,
+    bin_path: str,
+    prompt: str,
+    cwd: pathlib.Path,
+    empty_mcp_path: pathlib.Path,
+    model: Optional[str] = None,
+    timeout: int = 180,
+) -> subprocess.CompletedProcess[str]:
+    """Run an isolated single-turn read-only prompt on claude, codex, or gemini."""
+    env = dict(os.environ)
+    env.pop("CLAUDECODE", None)
+    if provider == "codex":
+        cmd = [bin_path, "exec", "--sandbox", "read-only"]
+        if model:
+            cmd.extend(["-m", model])
+        cmd.append(prompt)
+        return run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
+    if provider == "gemini":
+        cmd = [bin_path, "-p", prompt]
+        if model:
+            cmd.extend(["-m", model])
+        return run_cmd(cmd, cwd=cwd, env=env, timeout=timeout)
+    cmd = [
+        bin_path, "-p",
+        "--output-format", "json",
+        "--no-session-persistence",
+        "--setting-sources", "project,local",
+        "--strict-mcp-config",
+        "--mcp-config", str(empty_mcp_path),
+        "--max-turns", "1",
+    ]
+    if model:
+        cmd.extend(["--model", model])
+    return run_cmd(cmd, cwd=cwd, env=env, timeout=timeout, input_text=prompt)
+
+
 def run_blind_review(
     repo: pathlib.Path,
     state_dir: pathlib.Path,
@@ -4230,8 +4299,11 @@ def run_blind_review(
     claude_cmd: str = "claude",
     model: Optional[str] = None,
     timeout: int = 180,
+    votes: int = 3,
+    workers: int = 3,
+    providers: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Compare saved baseline vs treated diffs blindly in randomized A/B order."""
+    """Compare saved baseline vs treated diffs blindly with position-swapped multi-vote judging."""
     if run_id == "latest":
         cand = state_dir / "runs" / "latest_unredacted.json"
         report_path = cand if cand.is_file() else (state_dir / "runs" / "latest.json")
@@ -4240,6 +4312,10 @@ def run_blind_review(
         report_path = cand if cand.is_file() else (state_dir / "runs" / run_id / "report.json")
     if not report_path.is_file():
         raise RepoGymError(f"Eval report not found at {report_path}", code="NO_REPORT")
+
+    eff_votes = max(1, int(votes))
+    eff_workers = max(1, int(workers))
+    slots = _resolve_provider_slots(eff_votes, claude_cmd=claude_cmd, providers=providers)
 
     report = read_json(report_path)
     actual_run_id = str(report.get("run_id") or run_id)
@@ -4254,6 +4330,7 @@ def run_blind_review(
     baseline_wins = 0
     ties = 0
     identical_pairs = 0
+    total_cost_usd = 0.0
 
     for row in report.get("results", []):
         task_id = str(row.get("id") or "")
@@ -4279,56 +4356,117 @@ def run_blind_review(
                     "trial": i + 1,
                     "winner": "TIE",
                     "identical": True,
+                    "votes_total": 0,
+                    "votes_treated": 0,
+                    "votes_baseline": 0,
+                    "votes_tie": 0,
+                    "position_consistent": None,
+                    "vote_details": [],
                     "reason": "Byte-identical diffs",
                 })
                 continue
 
             digest = int(sha256_text(f"{actual_run_id}:{task_id}:{i + 1}")[:8], 16)
-            swap = (digest % 2) == 1
-            diff_a, diff_b = (t_diff, b_diff) if swap else (b_diff, t_diff)
-            prompt = (
-                "You are a blind senior code reviewer comparing two anonymous candidate patches (Solution A vs Solution B) "
-                "for the same repository task. Judge correctness, adherence to conventions, error handling, edge cases, "
-                "and simplicity. Do NOT assume either is better.\n\n"
-                "Reply with ONLY a JSON object: {\"winner\": \"A\" | \"B\" | \"TIE\", \"reason\": \"<1 sentence>\"}\n\n"
-                f"--- SOLUTION A ---\n{diff_a[:12000]}\n\n"
-                f"--- SOLUTION B ---\n{diff_b[:12000]}\n"
-            )
-            cmd = [
-                claude_cmd, "-p",
-                "--output-format", "json",
-                "--no-session-persistence",
-                "--setting-sources", "project,local",
-                "--strict-mcp-config",
-                "--mcp-config", str(empty_mcp_path),
-                "--max-turns", "1",
-            ]
-            if model:
-                cmd.extend(["--model", model])
-            env = dict(os.environ)
-            env.pop("CLAUDECODE", None)
-            proc = run_cmd(cmd, cwd=repo, env=env, timeout=timeout, input_text=prompt)
-            verdict = _parse_review_json(proc.stdout)
-            raw_w = verdict["winner"]
-            if raw_w == "TIE":
-                mapped = "TIE"
-                ties += 1
-            elif (raw_w == "A" and swap) or (raw_w == "B" and not swap):
-                mapped = "TREATED"
-                treated_wins += 1
+
+            def _exec_vote(v_idx: int) -> Dict[str, Any]:
+                swap = ((digest + v_idx) % 2) == 1
+                diff_a, diff_b = (t_diff, b_diff) if swap else (b_diff, t_diff)
+                prov_name, prov_bin = slots[v_idx]
+                prompt = (
+                    "You are a blind senior code reviewer comparing two anonymous candidate patches (Solution A vs Solution B) "
+                    "for the same repository task. Judge correctness, adherence to conventions, error handling, edge cases, "
+                    "and simplicity. Do NOT assume either is better.\n\n"
+                    "Reply with ONLY a JSON object: {\"winner\": \"A\" | \"B\" | \"TIE\", \"reason\": \"<1 sentence>\"}\n\n"
+                    f"--- SOLUTION A ---\n{diff_a[:12000]}\n\n"
+                    f"--- SOLUTION B ---\n{diff_b[:12000]}\n"
+                )
+                proc = _run_prompt_with_provider(
+                    provider=prov_name,
+                    bin_path=prov_bin,
+                    prompt=prompt,
+                    cwd=repo,
+                    empty_mcp_path=empty_mcp_path,
+                    model=model,
+                    timeout=timeout,
+                )
+                parsed_meta = _parse_agent_output(proc.stdout)
+                verdict = _parse_review_json(proc.stdout)
+                raw_w = verdict["winner"]
+                if raw_w == "TIE":
+                    mapped = "TIE"
+                elif (raw_w == "A" and swap) or (raw_w == "B" and not swap):
+                    mapped = "TREATED"
+                else:
+                    mapped = "BASELINE"
+                return {
+                    "vote": v_idx + 1,
+                    "provider": prov_name,
+                    "swapped": swap,
+                    "raw_winner": raw_w,
+                    "winner": mapped,
+                    "reason": verdict["reason"],
+                    "cost_usd": parsed_meta.get("cost_usd"),
+                }
+
+            vote_details: List[Dict[str, Any]] = []
+            if eff_workers <= 1 or eff_votes <= 1:
+                for v_idx in range(eff_votes):
+                    vote_details.append(_exec_vote(v_idx))
             else:
-                mapped = "BASELINE"
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, eff_votes)) as ex:
+                    futs = [ex.submit(_exec_vote, v_idx) for v_idx in range(eff_votes)]
+                    for fut in futs:
+                        vote_details.append(fut.result())
+
+            v_treated = sum(1 for vd in vote_details if vd["winner"] == "TREATED")
+            v_baseline = sum(1 for vd in vote_details if vd["winner"] == "BASELINE")
+            v_tie = sum(1 for vd in vote_details if vd["winner"] == "TIE")
+            for vd in vote_details:
+                if vd.get("cost_usd") is not None:
+                    total_cost_usd += float(vd["cost_usd"])
+
+            majority = (eff_votes // 2) + 1
+            if v_treated > v_baseline and v_treated >= majority:
+                pair_winner = "TREATED"
+                treated_wins += 1
+            elif v_baseline > v_treated and v_baseline >= majority:
+                pair_winner = "BASELINE"
                 baseline_wins += 1
+            else:
+                pair_winner = "TIE"
+                ties += 1
+
+            pos_consistent: Optional[bool] = None
+            if eff_votes >= 2:
+                non_swapped = {vd["winner"] for vd in vote_details if not vd["swapped"] and vd["winner"] != "TIE"}
+                swapped = {vd["winner"] for vd in vote_details if vd["swapped"] and vd["winner"] != "TIE"}
+                if non_swapped and swapped:
+                    pos_consistent = (non_swapped == swapped and len(non_swapped) == 1)
+                elif non_swapped or swapped:
+                    pos_consistent = False
+
+            winning_reasons = [
+                vd["reason"] for vd in vote_details if vd["winner"] == pair_winner and vd["reason"]
+            ]
+            rep_reason = winning_reasons[0] if winning_reasons else (vote_details[0]["reason"] if vote_details else "")
             pairs.append({
                 "label": label,
                 "trial": i + 1,
-                "winner": mapped,
+                "winner": pair_winner,
                 "identical": False,
-                "reason": verdict["reason"],
+                "votes_total": eff_votes,
+                "votes_treated": v_treated,
+                "votes_baseline": v_baseline,
+                "votes_tie": v_tie,
+                "position_consistent": pos_consistent,
+                "vote_details": vote_details,
+                "reason": rep_reason,
             })
 
     review_out = {
         "run_id": actual_run_id,
+        "votes_per_pair": eff_votes,
+        "total_cost_usd": round(total_cost_usd, 4),
         "pairs_reviewed": len(pairs),
         "identical_pairs": identical_pairs,
         "treated_wins": treated_wins,
@@ -4342,20 +4480,38 @@ def run_blind_review(
 
 
 def render_blind_review_markdown(rev: Dict[str, Any]) -> str:
+    votes_pp = rev.get("votes_per_pair", 1)
+    cost_usd = float(rev.get("total_cost_usd") or 0.0)
     lines = [
         f"### repo-gym review (Blind A/B Diff Judge — `{rev['run_id']}`)",
         "",
-        f"- **Pairs reviewed:** {rev['pairs_reviewed']} ({rev['identical_pairs']} byte-identical)",
+        f"- **Pairs reviewed:** {rev['pairs_reviewed']} ({rev['identical_pairs']} byte-identical) | **Votes/pair:** {votes_pp} | **Cost:** `${cost_usd:.4f}`",
         f"- **Treated wins:** **{rev['treated_wins']}** | **Baseline wins:** **{rev['baseline_wins']}** | **Ties:** **{rev['ties']}** (exact sign test p=`{rev['sign_test_p']}`)",
     ]
     for p in rev.get("pairs", []):
-        lines.append(f"- `{p['label']}` (t{p['trial']}): **{p['winner']}** — {p['reason']}")
+        if p.get("identical"):
+            vote_tag = "byte-identical"
+        else:
+            vt = p.get("votes_treated", 0)
+            vb = p.get("votes_baseline", 0)
+            vx = p.get("votes_tie", 0)
+            tot = p.get("votes_total", votes_pp)
+            if p["winner"] == "TREATED" and vt == tot:
+                vote_tag = f"{vt}/{tot} votes"
+            elif p["winner"] == "BASELINE" and vb == tot:
+                vote_tag = f"{vb}/{tot} votes"
+            else:
+                vote_tag = f"{vt}T/{vb}B/{vx}tie"
+            if p.get("position_consistent") is False:
+                vote_tag += ", pos-inconsistent"
+        lines.append(f"- `{p['label']}` (t{p['trial']}): **{p['winner']}** ({vote_tag}) — {p['reason']}")
     return "\n".join(lines)
 
 
 def cmd_review(args: argparse.Namespace) -> int:
     repo = pathlib.Path(args.repo).resolve()
     state_dir = resolve_state_dir(repo, args.state_dir)
+    provs = [p.strip() for p in str(args.providers).split(",") if p.strip()] if getattr(args, "providers", None) else None
     res = run_blind_review(
         repo=repo,
         state_dir=state_dir,
@@ -4363,11 +4519,669 @@ def cmd_review(args: argparse.Namespace) -> int:
         claude_cmd=str(args.claude_cmd),
         model=args.model,
         timeout=int(args.timeout),
+        votes=int(getattr(args, "votes", 3) or 3),
+        workers=int(getattr(args, "workers", 3) or 3),
+        providers=provs,
     )
     if args.json:
         print(json.dumps(res, indent=2))
     else:
         print(render_blind_review_markdown(res))
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Subcommand: synthesize (Offline Multi-Tree Rule Synthesis)
+# ---------------------------------------------------------------------------
+
+_SYNTH_SEVERITIES = ("critical", "important", "minor")
+_SYNTH_SEV_RANK = {"critical": 0, "important": 1, "minor": 2}
+_SYNTH_REC_RANK = {
+    "CORE_ADD": 0,
+    "KEEP_RARE_CRITICAL": 1,
+    "VERIFY_RARE_CRITICAL": 2,
+    "OPTIONAL_HYGIENE": 3,
+    "LOW_PRIORITY": 4,
+    "DROP_NUDGE_BLOAT": 5,
+    "DROPPED_BY_CHECKER": 6,
+    "DROP_STALE": 7,
+}
+
+
+def _norm_synth_severity(raw: Any) -> str:
+    s = str(raw or "important").strip().lower()
+    if s in _SYNTH_SEVERITIES:
+        return s
+    if s in ("blocker", "high", "severe"):
+        return "critical"
+    if s in ("low", "nit", "style"):
+        return "minor"
+    return "important"
+
+
+def _parse_synthesized_rules_json(raw_stdout: str) -> List[Dict[str, Any]]:
+    """Parse structured candidate rules JSON array/JSONL from a synthesis tree output."""
+    parsed = _parse_agent_output(raw_stdout)
+    text = (parsed.get("result_text") or raw_stdout or "").strip()
+    if not text:
+        return []
+    # Strip outer markdown code fences if present
+    lines = text.splitlines()
+    if lines and lines[0].lstrip().startswith("```") and lines[-1].strip().startswith("```"):
+        text = "\n".join(lines[1:-1]).strip()
+
+    raw_items: List[Any] = []
+    try:
+        loaded = json.loads(text)
+        if isinstance(loaded, list):
+            raw_items = loaded
+        elif isinstance(loaded, dict) and isinstance(loaded.get("rules"), list):
+            raw_items = loaded["rules"]
+    except ValueError:
+        m = re.search(r"\[[\s\S]*\]", text)
+        if m:
+            try:
+                loaded = json.loads(m.group(0))
+                if isinstance(loaded, list):
+                    raw_items = loaded
+            except ValueError:
+                raw_items = []
+        if not raw_items:
+            for ln in text.splitlines():
+                s = ln.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    try:
+                        obj = json.loads(s)
+                        if isinstance(obj, dict):
+                            raw_items.append(obj)
+                    except ValueError:
+                        continue
+
+    out: List[Dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        rule = str(item.get("rule") or item.get("detail") or "").strip()
+        if not title and not rule:
+            continue
+        if not title:
+            title = rule[:80]
+        if not rule:
+            rule = title
+        raw_paths = item.get("paths")
+        if isinstance(raw_paths, str):
+            paths = [raw_paths.strip()] if raw_paths.strip() else []
+        elif isinstance(raw_paths, list):
+            paths = [str(p).strip() for p in raw_paths if str(p).strip()]
+        else:
+            paths = []
+        raw_syms = item.get("symbols")
+        if isinstance(raw_syms, str):
+            syms = [raw_syms.strip()] if raw_syms.strip() else []
+        elif isinstance(raw_syms, list):
+            syms = [str(s).strip() for s in raw_syms if str(s).strip()]
+        else:
+            syms = []
+        out.append({
+            "title": title[:160],
+            "rule": rule[:600],
+            "paths": paths[:10],
+            "symbols": syms[:10],
+            "severity": _norm_synth_severity(item.get("severity")),
+            "evidence": str(item.get("evidence") or "")[:300],
+        })
+    return out
+
+
+def _rule_tokens(rule_obj: Dict[str, Any]) -> Set[str]:
+    text = f"{rule_obj.get('title', '')} {rule_obj.get('rule', '')}"
+    return {
+        t.lower()
+        for t in WORD_TOKEN_RE.findall(text)
+        if len(t) >= 3 and t.lower() not in STOP_TOKENS
+    }
+
+
+def verify_candidate_rule_against_head(
+    repo: pathlib.Path,
+    rule_obj: Dict[str, Any],
+    tracked: Sequence[str],
+    sym_index: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Verify a candidate rule's paths/globs and symbol references against HEAD."""
+    tracked_set = set(tracked)
+    all_symbols: Set[str] = sym_index.get("symbols") or set()
+    all_modules: Set[str] = sym_index.get("modules") or set()
+    dead_globs: List[str] = []
+    stale_refs: List[str] = []
+    verified_refs: List[str] = []
+
+    for pat in rule_obj.get("paths") or []:
+        norm_pat = pat.replace("\\", "/").lstrip("./")
+        if not norm_pat:
+            continue
+        if tracked:
+            if norm_pat in tracked_set or glob_matches_any(norm_pat, tracked):
+                verified_refs.append(norm_pat)
+            else:
+                dead_globs.append(norm_pat)
+        elif (repo / norm_pat).exists():
+            verified_refs.append(norm_pat)
+
+    path_refs, sym_refs = extract_harness_code_refs(f"{rule_obj.get('title', '')}\n{rule_obj.get('rule', '')}")
+    for pr in path_refs:
+        norm_pr = pr.replace("\\", "/").lstrip("./")
+        if norm_pr in tracked_set or (repo / norm_pr).is_file():
+            if norm_pr not in verified_refs:
+                verified_refs.append(norm_pr)
+        else:
+            if norm_pr not in stale_refs:
+                stale_refs.append(norm_pr)
+
+    explicit_syms = list(rule_obj.get("symbols") or []) + sym_refs
+    for sym in explicit_syms:
+        clean = sym.strip().strip("`")
+        if not clean:
+            continue
+        base_sym = clean.split("/")[0].rstrip("()")
+        if base_sym in IGNORED_SYMBOL_NAMES or base_sym.split(".")[0] in IGNORED_SYMBOL_NAMES:
+            continue
+        if base_sym in all_symbols or base_sym in all_modules or base_sym.split(".")[-1] in all_symbols:
+            if base_sym not in verified_refs:
+                verified_refs.append(base_sym)
+        elif clean in rule_obj.get("symbols", []):
+            if clean not in stale_refs:
+                stale_refs.append(clean)
+
+    grounded_ok = (len(dead_globs) == 0 and len(stale_refs) == 0)
+    return {
+        "grounded_ok": grounded_ok,
+        "dead_globs": dead_globs,
+        "stale_refs": stale_refs,
+        "verified_refs": verified_refs[:10],
+    }
+
+
+def merge_synthesized_rules(
+    tree_runs: Sequence[Dict[str, Any]],
+    repo: pathlib.Path,
+    tracked: Sequence[str],
+    sym_index: Dict[str, Any],
+    rare_share: float = 0.34,
+) -> Dict[str, Any]:
+    """Deterministically cluster candidate rules across isolated trees and rank by Agreement x Severity."""
+    valid_runs = [r for r in tree_runs if r.get("ok")]
+    total_trees = len(valid_runs)
+    total_from_scratch = sum(1 for r in valid_runs if r.get("prompt_mode") == "from_scratch")
+    total_review = sum(1 for r in valid_runs if r.get("prompt_mode") == "review")
+    distinct_providers_used = sorted({str(r.get("provider") or "claude") for r in valid_runs})
+
+    raw_clusters: List[Dict[str, Any]] = []
+    for run in valid_runs:
+        tree_id = str(run.get("tree_id") or "")
+        pmode = str(run.get("prompt_mode") or "from_scratch")
+        prov = str(run.get("provider") or "claude")
+        for robj in run.get("rules") or []:
+            toks = _rule_tokens(robj)
+            r_paths = set(robj.get("paths") or [])
+            matched: Optional[Dict[str, Any]] = None
+            best_score = 0.0
+            for cl in raw_clusters:
+                c_toks = cl["tokens"]
+                if not toks or not c_toks:
+                    continue
+                inter = len(toks & c_toks)
+                if inter == 0:
+                    continue
+                union = len(toks | c_toks)
+                jacc = inter / float(union)
+                overlap = inter / float(min(len(toks), len(c_toks)))
+                c_paths = set(cl["paths"])
+                paths_compat = (not r_paths) or (not c_paths) or bool(r_paths & c_paths)
+                if (jacc >= 0.35 or overlap >= 0.55) and (paths_compat or jacc >= 0.55):
+                    score = max(jacc, overlap)
+                    if score > best_score:
+                        best_score = score
+                        matched = cl
+
+            if matched is None:
+                raw_clusters.append({
+                    "title": robj["title"],
+                    "rule": robj["rule"],
+                    "tokens": set(toks),
+                    "paths": list(robj.get("paths") or []),
+                    "symbols": list(robj.get("symbols") or []),
+                    "evidences": [robj["evidence"]] if robj.get("evidence") else [],
+                    "max_severity": robj["severity"],
+                    "severity_votes": collections.Counter([robj["severity"]]),
+                    "tree_ids": {tree_id} if tree_id else set(),
+                    "from_scratch_trees": {tree_id} if (tree_id and pmode == "from_scratch") else set(),
+                    "review_trees": {tree_id} if (tree_id and pmode == "review") else set(),
+                    "providers": {prov},
+                })
+            else:
+                matched["tokens"].update(toks)
+                for p in robj.get("paths") or []:
+                    if p not in matched["paths"]:
+                        matched["paths"].append(p)
+                for s in robj.get("symbols") or []:
+                    if s not in matched["symbols"]:
+                        matched["symbols"].append(s)
+                ev = robj.get("evidence") or ""
+                if ev and ev not in matched["evidences"] and len(matched["evidences"]) < 5:
+                    matched["evidences"].append(ev)
+                sev = robj["severity"]
+                matched["severity_votes"][sev] += 1
+                if _SYNTH_SEV_RANK[sev] < _SYNTH_SEV_RANK[matched["max_severity"]]:
+                    matched["max_severity"] = sev
+                    matched["title"] = robj["title"]
+                    matched["rule"] = robj["rule"]
+                if tree_id:
+                    matched["tree_ids"].add(tree_id)
+                    if pmode == "from_scratch":
+                        matched["from_scratch_trees"].add(tree_id)
+                    else:
+                        matched["review_trees"].add(tree_id)
+                matched["providers"].add(prov)
+
+    clusters: List[Dict[str, Any]] = []
+    for idx, cl in enumerate(raw_clusters, start=1):
+        support_count = len(cl["tree_ids"])
+        fs_count = len(cl["from_scratch_trees"])
+        rv_count = len(cl["review_trees"])
+        support_ratio = round(support_count / float(max(1, total_trees)), 3)
+        provs = sorted(cl["providers"])
+        is_rare = (support_ratio <= rare_share) or (
+            total_trees >= 2 and len(distinct_providers_used) >= 2 and len(provs) == 1
+        )
+        review_only = (total_from_scratch > 0 and fs_count == 0 and rv_count > 0)
+        max_sev = cl["max_severity"]
+        grounding = verify_candidate_rule_against_head(
+            repo,
+            {"title": cl["title"], "rule": cl["rule"], "paths": cl["paths"], "symbols": cl["symbols"]},
+            tracked,
+            sym_index,
+        )
+        if not grounding["grounded_ok"]:
+            rec = "DROP_STALE"
+        elif review_only and max_sev == "minor":
+            rec = "DROP_NUDGE_BLOAT"
+        elif (not is_rare) and max_sev in ("critical", "important"):
+            rec = "CORE_ADD"
+        elif is_rare and max_sev == "critical":
+            rec = "VERIFY_RARE_CRITICAL"
+        elif (not is_rare) and max_sev == "minor":
+            rec = "OPTIONAL_HYGIENE"
+        else:
+            rec = "LOW_PRIORITY"
+
+        clusters.append({
+            "id": f"R{idx:02d}",
+            "title": cl["title"],
+            "rule": cl["rule"],
+            "paths": cl["paths"],
+            "symbols": cl["symbols"],
+            "evidences": cl["evidences"],
+            "max_severity": max_sev,
+            "critical_votes": int(cl["severity_votes"].get("critical", 0)),
+            "important_votes": int(cl["severity_votes"].get("important", 0)),
+            "minor_votes": int(cl["severity_votes"].get("minor", 0)),
+            "support_count": support_count,
+            "total_trees": total_trees,
+            "support_ratio": support_ratio,
+            "from_scratch_count": fs_count,
+            "total_from_scratch": total_from_scratch,
+            "review_count": rv_count,
+            "total_review": total_review,
+            "providers": provs,
+            "is_rare": is_rare,
+            "review_only": review_only,
+            "grounding": grounding,
+            "recommendation": rec,
+            "checker_verdict": None,
+            "checker_reason": "",
+        })
+
+    clusters.sort(
+        key=lambda c: (
+            _SYNTH_REC_RANK.get(c["recommendation"], 9),
+            -c["support_count"],
+            c["title"],
+        )
+    )
+    return {
+        "total_trees": total_trees,
+        "total_from_scratch": total_from_scratch,
+        "total_review": total_review,
+        "providers_used": distinct_providers_used,
+        "clusters": clusters,
+    }
+
+
+def _check_rare_critical_candidates(
+    repo: pathlib.Path,
+    clusters: List[Dict[str, Any]],
+    empty_mcp_path: pathlib.Path,
+    claude_cmd: str,
+    model: Optional[str],
+    timeout: int,
+) -> float:
+    """Ask a source-grounded checker to keep/drop VERIFY_RARE_CRITICAL candidates without majority-bias."""
+    targets = [c for c in clusters if c.get("recommendation") == "VERIFY_RARE_CRITICAL"][:10]
+    if not targets:
+        return 0.0
+
+    items_block: List[str] = []
+    for c in targets:
+        snippet_parts: List[str] = []
+        for rel in (c.get("paths") or [])[:2]:
+            p = repo / rel
+            if p.is_file():
+                try:
+                    snippet_parts.append(f"  File `{rel}` (top lines):\n  " + "\n  ".join(p.read_text(encoding="utf-8", errors="ignore").splitlines()[:20]))
+                except OSError:
+                    continue
+        items_block.append(
+            f"- ID: {c['id']}\n"
+            f"  Title: {c['title']}\n"
+            f"  Rule: {c['rule']}\n"
+            f"  Paths: {', '.join(c.get('paths') or []) or '(global)'}\n"
+            + ("\n".join(snippet_parts) + "\n" if snippet_parts else "")
+        )
+
+    prompt = (
+        "You are verifying RARE + CRITICAL repository rule candidates against the live repository.\n"
+        "Rare does NOT mean wrong — subtle edge cases and footguns are often caught by only one tree.\n"
+        "Vote `keep` if valid and worth remembering; vote `drop` only if `wrong`, `out_of_scope`, `duplicate`, or `weak`.\n"
+        "Reply with ONLY a JSON array of objects: "
+        '[{"id": "R01", "verdict": "keep" | "drop", "reason": "<1 sentence>"}]\n\n'
+        + "\n".join(items_block)
+    )
+    proc = _run_prompt_with_provider(
+        provider="claude",
+        bin_path=claude_cmd,
+        prompt=prompt,
+        cwd=repo,
+        empty_mcp_path=empty_mcp_path,
+        model=model,
+        timeout=timeout,
+    )
+    parsed_meta = _parse_agent_output(proc.stdout)
+    cost = float(parsed_meta.get("cost_usd") or 0.0)
+    text = (parsed_meta.get("result_text") or proc.stdout or "").strip()
+    lines = text.splitlines()
+    if lines and lines[0].lstrip().startswith("```") and lines[-1].strip().startswith("```"):
+        text = "\n".join(lines[1:-1]).strip()
+
+    verdicts: List[Any] = []
+    try:
+        loaded = json.loads(text)
+        if isinstance(loaded, list):
+            verdicts = loaded
+    except ValueError:
+        m = re.search(r"\[[\s\S]*\]", text)
+        if m:
+            try:
+                loaded = json.loads(m.group(0))
+                if isinstance(loaded, list):
+                    verdicts = loaded
+            except ValueError:
+                verdicts = []
+
+    by_id = {c["id"]: c for c in targets}
+    for v in verdicts:
+        if not isinstance(v, dict):
+            continue
+        cid = str(v.get("id") or "").strip()
+        if cid not in by_id:
+            continue
+        raw_v = str(v.get("verdict") or "").strip().lower()
+        reason = str(v.get("reason") or "")[:240]
+        if raw_v == "keep":
+            by_id[cid]["checker_verdict"] = "kept"
+            by_id[cid]["checker_reason"] = reason
+            by_id[cid]["recommendation"] = "KEEP_RARE_CRITICAL"
+        elif raw_v == "drop":
+            by_id[cid]["checker_verdict"] = "dropped"
+            by_id[cid]["checker_reason"] = reason
+            by_id[cid]["recommendation"] = "DROPPED_BY_CHECKER"
+        else:
+            by_id[cid]["checker_verdict"] = "disputed"
+            by_id[cid]["checker_reason"] = reason
+    return cost
+
+
+def _load_comment_slices(state_dir: pathlib.Path, num_trees: int, per_slice: int = 20) -> List[List[str]]:
+    path = state_dir / "train_review_comments.jsonl"
+    if not path.is_file():
+        return [[] for _ in range(max(1, num_trees))]
+    rows: List[str] = []
+    try:
+        for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            sub = obj.get("subsystem") or ""
+            body = " ".join(str(obj.get("body") or "").split())[:220]
+            if body:
+                rows.append(f"[{sub}] {body}")
+    except OSError:
+        return [[] for _ in range(max(1, num_trees))]
+    if not rows:
+        return [[] for _ in range(max(1, num_trees))]
+    slices: List[List[str]] = []
+    for t_idx in range(max(1, num_trees)):
+        picked = [rows[i] for i in range(t_idx, len(rows), max(1, num_trees))][:per_slice]
+        slices.append(picked)
+    return slices
+
+
+def run_synthesize(
+    repo: pathlib.Path,
+    state_dir: pathlib.Path,
+    trees: int = 6,
+    workers: int = 3,
+    mode: str = "dual",
+    providers: Optional[Sequence[str]] = None,
+    claude_cmd: str = "claude",
+    model: Optional[str] = None,
+    timeout: int = 180,
+    check_rare: bool = True,
+) -> Dict[str, Any]:
+    """Run an offline multi-tree rule synthesis forest over train_digest.md (never reads holdout)."""
+    digest_path = state_dir / "train_digest.md"
+    if not digest_path.is_file():
+        raise RepoGymError(f"Training digest not found at {digest_path}. Run `repo-gym mine` first.", code="NO_TRAIN_DIGEST")
+
+    digest_text = digest_path.read_text(encoding="utf-8", errors="replace")[:20000]
+    learnings_idx_path = state_dir / "filtered_learnings_index.md"
+    learnings_text = learnings_idx_path.read_text(encoding="utf-8", errors="replace")[:8000] if learnings_idx_path.is_file() else ""
+    harness_files = collect_harness_files(repo)
+    existing_harness_text = ""
+    if harness_files:
+        chunks = [f"### {rel}\n{raw.decode('utf-8', errors='replace')[:2000]}" for rel, raw in sorted(harness_files.items())[:8]]
+        existing_harness_text = "\n\n".join(chunks)
+
+    eff_trees = max(1, int(trees))
+    eff_workers = max(1, int(workers))
+    if mode == "dual" and harness_files and eff_trees >= 2:
+        n_scratch = eff_trees // 2
+        prompt_modes = ["from_scratch"] * n_scratch + ["review"] * (eff_trees - n_scratch)
+    elif mode == "review" and harness_files:
+        prompt_modes = ["review"] * eff_trees
+    else:
+        prompt_modes = ["from_scratch"] * eff_trees
+
+    slots = _resolve_provider_slots(eff_trees, claude_cmd=claude_cmd, providers=providers)
+    comment_slices = _load_comment_slices(state_dir, eff_trees, per_slice=20)
+
+    synth_dir = state_dir / "synthesis"
+    raw_dir = synth_dir / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    empty_mcp_path = state_dir / "empty_mcp.json"
+    if not empty_mcp_path.is_file():
+        empty_mcp_path.parent.mkdir(parents=True, exist_ok=True)
+        empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
+
+    def _exec_tree(idx: int) -> Dict[str, Any]:
+        pmode = prompt_modes[idx]
+        prov_name, prov_bin = slots[idx]
+        tree_id = f"{prov_name}-{pmode}-{idx + 1}"
+        slice_block = "\n".join(f"- {ln}" for ln in comment_slices[idx]) if comment_slices[idx] else "(none)"
+        header = (
+            "You are synthesizing concise, high-signal repository coding rules for CLAUDE.md / .claude/rules/.\n"
+            "Do NOT suggest generic style fluff. Focus on concrete repo-specific invariants, traps, and recurring review findings.\n"
+        )
+        if pmode == "review" and existing_harness_text:
+            header += (
+                "Compare the training history against the EXISTING harness below and propose only rules that fill genuine gaps.\n\n"
+                f"## Existing Harness\n{existing_harness_text}\n\n"
+            )
+        else:
+            header += "Work FROM SCRATCH using only the training history below (ignore any existing CLAUDE.md).\n\n"
+
+        prompt = (
+            header
+            + f"## Training Digest\n{digest_text}\n\n"
+            + (f"## Filtered Learnings Index\n{learnings_text}\n\n" if learnings_text else "")
+            + f"## Review Comment Sample (slice {idx + 1}/{eff_trees})\n{slice_block}\n\n"
+            + "Reply with ONLY a JSON array of objects:\n"
+            + '[{"title": "<short name>", "rule": "<concise actionable rule>", "paths": ["src/..."], '
+            + '"symbols": ["OptionalSymbol"], "severity": "critical" | "important" | "minor", "evidence": "<why>"}]\n'
+        )
+        proc = _run_prompt_with_provider(
+            provider=prov_name,
+            bin_path=prov_bin,
+            prompt=prompt,
+            cwd=repo,
+            empty_mcp_path=empty_mcp_path,
+            model=model,
+            timeout=timeout,
+        )
+        parsed_meta = _parse_agent_output(proc.stdout)
+        rules = _parse_synthesized_rules_json(proc.stdout) if proc.returncode == 0 else []
+        ok = proc.returncode == 0 and (len(rules) > 0 or bool((proc.stdout or "").strip()))
+        rec = {
+            "tree_id": tree_id,
+            "prompt_mode": pmode,
+            "provider": prov_name,
+            "ok": ok,
+            "exit_code": proc.returncode,
+            "cost_usd": parsed_meta.get("cost_usd"),
+            "rules": rules,
+        }
+        write_json(raw_dir / f"{tree_id}.json", rec)
+        return rec
+
+    tree_runs: List[Dict[str, Any]] = []
+    if eff_workers <= 1 or eff_trees <= 1:
+        for idx in range(eff_trees):
+            tree_runs.append(_exec_tree(idx))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(eff_workers, eff_trees)) as ex:
+            futs = [ex.submit(_exec_tree, idx) for idx in range(eff_trees)]
+            for fut in futs:
+                tree_runs.append(fut.result())
+
+    tracked = git_tracked_files(repo)
+    sym_index = build_head_symbol_index(repo, tracked)
+    merged = merge_synthesized_rules(tree_runs, repo, tracked, sym_index)
+    checker_cost = 0.0
+    if check_rare:
+        checker_cost = _check_rare_critical_candidates(
+            repo=repo,
+            clusters=merged["clusters"],
+            empty_mcp_path=empty_mcp_path,
+            claude_cmd=claude_cmd,
+            model=model,
+            timeout=timeout,
+        )
+        merged["clusters"].sort(
+            key=lambda c: (
+                _SYNTH_REC_RANK.get(c["recommendation"], 9),
+                -c["support_count"],
+                c["title"],
+            )
+        )
+
+    total_cost = checker_cost + sum(float(r["cost_usd"]) for r in tree_runs if r.get("cost_usd") is not None)
+    counts = collections.Counter(c["recommendation"] for c in merged["clusters"])
+    state_warn = state_dir_claude_warning(repo, state_dir)
+    out = {
+        "version": VERSION,
+        "repo": str(repo),
+        "mode": mode,
+        "trees_requested": eff_trees,
+        "trees_valid": merged["total_trees"],
+        "total_from_scratch": merged["total_from_scratch"],
+        "total_review": merged["total_review"],
+        "providers_used": merged["providers_used"],
+        "total_cost_usd": round(total_cost, 4),
+        "counts": dict(counts),
+        "warnings": [state_warn] if state_warn else [],
+        "shortlist_path": str(synth_dir / "shortlist.md"),
+        "clusters": merged["clusters"],
+    }
+    write_json(synth_dir / "report.json", out)
+    (synth_dir / "shortlist.md").write_text(render_synthesis_markdown(out) + "\n", encoding="utf-8")
+    return out
+
+
+def render_synthesis_markdown(data: Dict[str, Any]) -> str:
+    lines = [
+        f"### repo-gym synthesize (`{data.get('mode', 'dual')}` — {data.get('trees_valid', 0)}/{data.get('trees_requested', 0)} valid trees)",
+        "",
+        f"- **From-scratch trees:** {data.get('total_from_scratch', 0)} | **Review trees:** {data.get('total_review', 0)} | **Cost:** `${data.get('total_cost_usd', 0.0):.4f}`",
+        f"- **Providers:** {', '.join(data.get('providers_used') or ['claude'])}",
+    ]
+    for w_msg in data.get("warnings") or []:
+        lines.append(f"- **Warning:** {w_msg}")
+    clusters = data.get("clusters") or []
+    if not clusters:
+        lines.append("\nNo candidate rules extracted.")
+        return "\n".join(lines)
+    lines.extend([
+        "",
+        "| ID | Recommendation | Agreement | From-scratch | Severity | Paths | Rule |",
+        "| :--- | :--- | :---: | :---: | :---: | :--- | :--- |",
+    ])
+    for c in clusters:
+        agr = f"{c['support_count']}/{c['total_trees']}"
+        fs_s = f"{c['from_scratch_count']}/{c['total_from_scratch']}" if c.get("total_from_scratch") else "n/a"
+        paths_s = ", ".join(c.get("paths") or [])[:40] or "(global)"
+        rule_s = f"**{c['title']}**: {c['rule']}".replace("|", "/")[:140]
+        if c.get("checker_verdict"):
+            rule_s += f" *(checker: {c['checker_verdict']})*"
+        lines.append(
+            f"| `{c['id']}` | **{c['recommendation']}** | {agr} | {fs_s} | {c['max_severity']} | `{paths_s}` | {rule_s} |"
+        )
+    return "\n".join(lines)
+
+
+def cmd_synthesize(args: argparse.Namespace) -> int:
+    repo = pathlib.Path(args.repo).resolve()
+    state_dir = resolve_state_dir(repo, args.state_dir)
+    provs = [p.strip() for p in str(args.providers).split(",") if p.strip()] if getattr(args, "providers", None) else None
+    res = run_synthesize(
+        repo=repo,
+        state_dir=state_dir,
+        trees=int(args.trees),
+        workers=int(args.workers),
+        mode=str(args.mode),
+        providers=provs,
+        claude_cmd=str(args.claude_cmd),
+        model=args.model,
+        timeout=int(args.timeout),
+        check_rare=bool(args.check_rare),
+    )
+    if args.json:
+        print(json.dumps(res, indent=2))
+    else:
+        print(render_synthesis_markdown(res))
     return 0
 
 
@@ -4698,9 +5512,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--claude-cmd", default="claude")
     p_rev.add_argument("--model", default=None)
     p_rev.add_argument("--timeout", type=int, default=180)
+    p_rev.add_argument("--votes", type=int, default=3, help="Number of independent position-swapped judge votes per pair (default: 3).")
+    p_rev.add_argument("--workers", type=int, default=3, help="Parallel judge workers (default: 3).")
+    p_rev.add_argument("--providers", default=None, help="Optional comma-separated judge providers (auto|claude|codex|gemini).")
     p_rev.add_argument("--json", action="store_true")
     p_rev.add_argument("--markdown", action="store_true")
     p_rev.set_defaults(func=cmd_review)
+
+    p_syn = sub.add_parser("synthesize", help="Offline multi-tree rule synthesis (dual from-scratch/review + rare-critical rescue).")
+    p_syn.add_argument("--repo", default=".")
+    p_syn.add_argument("--state-dir", default=None)
+    p_syn.add_argument("--trees", type=int, default=6, help="Number of isolated synthesis trees (default: 6).")
+    p_syn.add_argument("--workers", type=int, default=3, help="Parallel synthesis workers (default: 3).")
+    p_syn.add_argument("--mode", choices=["dual", "from-scratch", "review"], default="dual")
+    p_syn.add_argument("--providers", default=None, help="Optional comma-separated providers (auto|claude|codex|gemini).")
+    p_syn.add_argument("--claude-cmd", default="claude")
+    p_syn.add_argument("--model", default=None)
+    p_syn.add_argument("--timeout", type=int, default=180)
+    p_syn.add_argument("--check-rare", dest="check_rare", action="store_true", default=True, help="Verify rare+critical candidates against HEAD.")
+    p_syn.add_argument("--no-check-rare", dest="check_rare", action="store_false")
+    p_syn.add_argument("--json", action="store_true")
+    p_syn.add_argument("--markdown", action="store_true")
+    p_syn.set_defaults(func=cmd_synthesize)
 
     p_guide = sub.add_parser("guide", help="Spatio-temporal task navigation brief (entrypoints, co-change, hotspots, rules, reviews).")
     p_guide.add_argument("--repo", default=".")

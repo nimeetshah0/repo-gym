@@ -1,7 +1,7 @@
 {
   "name": "repo-gym",
   "displayName": "Repo Gym",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Mine your repo's PR history, review comments, and test suite into a verified Claude Code harness with automated A/B PR-replay benchmarking.",
   "author": {
     "name": "Nimeet Shah",
