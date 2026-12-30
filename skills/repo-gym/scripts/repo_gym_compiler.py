@@ -431,13 +431,14 @@ def run_compile_rules(
     glob_single_fn: Optional[Callable[[str, str], bool]] = None,
     candidates_file: Optional[pathlib.Path] = None,
     use_llm: bool = True,
-    llm_runner: Optional[Callable[[str], str]] = None,
+    llm_runner: Optional[Callable[[str], Any]] = None,
     extract_json_fn: Optional[Callable[[str, Optional[str]], Optional[Dict[str, Any]]]] = None,
     max_existing_files: int = 10,
     max_existing_ratio: float = 0.15,
     apply_verigate: bool = True,
     fallback_rules: bool = False,
     dry_run: bool = False,
+    installed_deps: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Compile mined lessons into self-tested deterministic checks, verigate traps, or dropped items."""
     repo = repo.resolve()
@@ -474,9 +475,24 @@ def run_compile_rules(
                 if isinstance(c, dict) and str(c.get("recommendation") or "") in SYNTH_KEEP_RECOMMENDATIONS:
                     clusters_for_llm.append(c)
 
-    def _compile_cluster_via_llm(cluster: Dict[str, Any], feedback: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    def _compile_cluster_via_llm(
+        cluster: Dict[str, Any],
+        feedback: Optional[str] = None,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str], str]:
         if not use_llm or llm_runner is None or extract_json_fn is None:
-            return None
+            return None, "COMPILE_ERROR", "LLM compiler is unavailable."
+        dep_note = ""
+        if installed_deps:
+            matched_d = cluster.get("dep_versions_matched") or {}
+            if not matched_d:
+                blob = f"{cluster.get('title', '')} {cluster.get('rule', '')}".lower()
+                matched_d = {
+                    k: v for k, v in installed_deps.items()
+                    if len(k) >= 3 and re.search(rf"\b{re.escape(k.lower())}\b", blob)
+                }
+            if matched_d:
+                dep_lines = ", ".join(f"{k}=={v}" for k, v in sorted(matched_d.items())[:10])
+                dep_note = f"\nInstalled versions at HEAD (do not compile outdated library claims): {dep_lines}\n"
         prompt = (
             "Classify this repository review lesson into EXACTLY ONE JSON object:\n"
             '- "kind": "compile" (if enforceable by a fast regex pattern rule on a single file), '
@@ -490,11 +506,32 @@ def run_compile_rules(
             'For "drop", include:\n'
             '{"kind":"drop","title":"<title>","reason":"<why>"}\n\n'
             f"Lesson:\n{json.dumps(cluster, indent=2)}\n"
+            + dep_note
         )
         if feedback:
             prompt += f"\nPrevious attempt failed verification:\n{feedback}\nTighten the regex/exclude_pattern or switch to kind='trap' or 'drop'.\n"
-        raw_out = llm_runner(prompt)
-        return extract_json_fn(raw_out, "kind")
+
+        max_attempts = 2 if feedback is None else 1
+        last_status = "UNREADABLE_RESPONSE"
+        last_detail = ""
+        for _attempt in range(max_attempts):
+            res = llm_runner(prompt)
+            if isinstance(res, dict):
+                if not res.get("ok", False):
+                    return None, "COMPILE_ERROR", str(res.get("error") or "LLM CLI invocation failed.")[:300]
+                raw_out = str(res.get("text") or "").strip()
+            else:
+                raw_out = str(res or "").strip()
+            if not raw_out:
+                last_status = "COMPILE_ERROR"
+                last_detail = "LLM returned empty output."
+                continue
+            parsed_obj = extract_json_fn(raw_out, "kind")
+            if isinstance(parsed_obj, dict):
+                return parsed_obj, None, ""
+            last_status = "UNREADABLE_RESPONSE"
+            last_detail = f"Unreadable compiler JSON (expected object with 'kind'): {raw_out[:180]}"
+        return None, last_status, last_detail
 
     work_items: List[Tuple[Dict[str, Any], Optional[Dict[str, Any]]]] = [(it, None) for it in direct_items]
     for cl in clusters_for_llm:
@@ -516,7 +553,20 @@ def run_compile_rules(
     entries: List[Dict[str, Any]] = []
 
     for direct, orig_cluster in work_items:
-        cand = dict(direct) if direct else (_compile_cluster_via_llm(orig_cluster or {}) or {})
+        if direct:
+            cand = dict(direct)
+        else:
+            parsed_cand, err_status, err_detail = _compile_cluster_via_llm(orig_cluster or {})
+            if parsed_cand is None:
+                err_id = _slug_id(str((orig_cluster or {}).get("title") or "compile-error"))
+                entries.append({
+                    "id": err_id,
+                    "title": str((orig_cluster or {}).get("title") or err_id),
+                    "status": err_status or "COMPILE_ERROR",
+                    "detail": err_detail or "Failed to compile lesson via LLM.",
+                })
+                continue
+            cand = parsed_cand
         kind = str(cand.get("kind") or ("compile" if (cand.get("pattern") or cand.get("yaml")) else "drop")).lower()
 
         if kind == "trap":
@@ -553,7 +603,7 @@ def run_compile_rules(
         # At most 1 LLM refinement pass on SELF_TEST_FAILED or NOISY_RULE
         if ver["status"] in ("SELF_TEST_FAILED", "NOISY_RULE") and orig_cluster is not None and use_llm and llm_runner is not None:
             fb = f"status={ver['status']}; errors={ver['errors']}; sample_hits={ver['sample_hits']}"
-            refined = _compile_cluster_via_llm(orig_cluster, feedback=fb)
+            refined, _r_err, _r_detail = _compile_cluster_via_llm(orig_cluster, feedback=fb)
             if isinstance(refined, dict):
                 rkind = str(refined.get("kind") or "").lower()
                 if rkind == "trap":
@@ -652,12 +702,14 @@ def run_compile_rules(
 
 def render_compile_rules_markdown(report: Dict[str, Any]) -> str:
     counts = report.get("counts") or {}
+    err_count = counts.get("COMPILE_ERROR", 0) + counts.get("UNREADABLE_RESPONSE", 0)
+    err_part = f" | **Errors/Unreadable:** {err_count}" if err_count > 0 else ""
     lines = [
         f"### repo-gym compile-rules{' (dry-run)' if report.get('dry_run') else ''}",
         "",
         f"- **Compiled:** {counts.get('COMPILED', 0)} | **Routed to trap:** {counts.get('ROUTED_TO_TRAP', 0)} | "
         f"**Rejected (noisy/self-test):** {counts.get('NOISY_RULE', 0) + counts.get('SELF_TEST_FAILED', 0)} | "
-        f"**Dropped:** {counts.get('DROPPED', 0)}",
+        f"**Dropped:** {counts.get('DROPPED', 0)}{err_part}",
     ]
     if report.get("patterns_file"):
         lines.append(f"- **Checks file:** `{report['patterns_file']}`")

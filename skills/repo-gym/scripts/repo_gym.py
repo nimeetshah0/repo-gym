@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.8.1"
+VERSION = "0.8.2"
 
 _SCRIPT_DIR = str(pathlib.Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
@@ -5390,7 +5390,336 @@ _SYNTH_REC_RANK = {
     "DROP_NUDGE_BLOAT": 5,
     "DROPPED_BY_CHECKER": 6,
     "DROP_STALE": 7,
+    "DROP_OUTDATED_CLAIM": 8,
 }
+
+_DEP_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "phoenix.liveview": ("phoenix_live_view",),
+    "liveview": ("phoenix_live_view",),
+    "phoenix": ("phoenix",),
+    "ecto": ("ecto", "ecto_sql"),
+    "oban": ("oban",),
+    "absinthe": ("absinthe",),
+    "tesla": ("tesla",),
+    "req": ("req",),
+    "finch": ("finch",),
+    "cachex": ("cachex",),
+    "swoosh": ("swoosh",),
+    "next.js": ("next",),
+    "nextjs": ("next",),
+    "nextresponse": ("next",),
+    "nextrequest": ("next",),
+    "react": ("react",),
+    "tailwind": ("tailwindcss",),
+    "tailwindcss": ("tailwindcss",),
+    "typescript": ("typescript",),
+    "prisma": ("prisma", "@prisma/client"),
+    "drizzle": ("drizzle-orm",),
+    "vitest": ("vitest",),
+    "zod": ("zod",),
+    "playwright": ("@playwright/test", "playwright"),
+    "elixir": ("elixir",),
+}
+
+_LIB_CLAIM_CUE_RE = re.compile(
+    r"\b(?:doesn'?t\s+support|does\s+not\s+support|not\s+supported|unsupported|limitation|"
+    r"workaround|deprecated|removed|defaults?\s+to|by\s+default|bug\s+in|broken\s+in|"
+    r"version|upgrade|requires|incompatible)\b|\bv\d+(?:\.\d+)*\b",
+    re.IGNORECASE,
+)
+
+
+def extract_installed_deps(repo: pathlib.Path) -> Dict[str, Any]:
+    """Extract resolved library and runtime versions from lockfiles/manifests (stdlib only)."""
+    packages: Dict[str, str] = {}
+    runtimes: Dict[str, str] = {}
+    sources: List[str] = []
+
+    def _read_txt(p: pathlib.Path) -> str:
+        try:
+            return p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return ""
+
+    # 1. Elixir: mix.lock (exact) then mix.exs (fallback + runtime)
+    mix_lock = repo / "mix.lock"
+    if mix_lock.is_file():
+        sources.append("mix.lock")
+        ml_txt = _read_txt(mix_lock)
+        for m in re.finditer(r'"([a-z0-9_]+)"\s*:\s*\{:hex,\s*:[a-z0-9_]+,\s*"([^"]+)"', ml_txt):
+            packages[m.group(1)] = m.group(2)
+    mix_exs = repo / "mix.exs"
+    if mix_exs.is_file():
+        sources.append("mix.exs")
+        me_txt = _read_txt(mix_exs)
+        em = re.search(r'\belixir\s*:\s*"([^"]+)"', me_txt)
+        if em:
+            runtimes["elixir"] = em.group(1)
+        for m in re.finditer(r'\{:([a-z0-9_]+)\s*,\s*"([^"]+)"', me_txt):
+            packages.setdefault(m.group(1), m.group(2).lstrip("~> ").strip())
+
+    # 2. JS/TS: package.json baseline, overridden by package-lock.json / pnpm-lock.yaml / yarn.lock
+    pkg_json = repo / "package.json"
+    if pkg_json.is_file():
+        sources.append("package.json")
+        try:
+            pdata = json.loads(_read_txt(pkg_json))
+            for sec in ("dependencies", "devDependencies", "peerDependencies"):
+                sec_map = pdata.get(sec)
+                if isinstance(sec_map, dict):
+                    for k, v in sec_map.items():
+                        if isinstance(v, str):
+                            packages.setdefault(str(k), v.lstrip("^~>=< ").strip())
+            eng = pdata.get("engines")
+            if isinstance(eng, dict) and isinstance(eng.get("node"), str):
+                runtimes.setdefault("node", eng["node"])
+        except ValueError:
+            pass
+
+    pkg_lock = repo / "package-lock.json"
+    if pkg_lock.is_file():
+        sources.append("package-lock.json")
+        try:
+            ldata = json.loads(_read_txt(pkg_lock))
+            lpkgs = ldata.get("packages")
+            if isinstance(lpkgs, dict):
+                for key, info in lpkgs.items():
+                    if not isinstance(info, dict) or not info.get("version"):
+                        continue
+                    if key.startswith("node_modules/") and key.count("node_modules/") == 1:
+                        name = key[len("node_modules/"):]
+                        packages[name] = str(info["version"])
+            ldeps = ldata.get("dependencies")
+            if isinstance(ldeps, dict):
+                for name, info in ldeps.items():
+                    if isinstance(info, dict) and info.get("version"):
+                        packages[str(name)] = str(info["version"])
+        except ValueError:
+            pass
+
+    pnpm_lock = repo / "pnpm-lock.yaml"
+    if pnpm_lock.is_file():
+        sources.append("pnpm-lock.yaml")
+        pl_txt = _read_txt(pnpm_lock)
+        cur_pkg: Optional[str] = None
+        for ln in pl_txt.splitlines():
+            pm = re.match(r"^\s{2,6}'?(@?[A-Za-z0-9_./-]+)'?:\s*$", ln)
+            if pm:
+                cur_pkg = pm.group(1)
+                continue
+            vm = re.match(r"^\s{4,10}version:\s*'?([0-9]+\.[0-9A-Za-z._-]+)", ln)
+            if vm and cur_pkg:
+                packages[cur_pkg] = vm.group(1)
+                cur_pkg = None
+
+    yarn_lock = repo / "yarn.lock"
+    if yarn_lock.is_file():
+        sources.append("yarn.lock")
+        yl_txt = _read_txt(yarn_lock)
+        cur_name: Optional[str] = None
+        for ln in yl_txt.splitlines():
+            hm = re.match(r'^"?(@?[^@"\s:]+)@', ln)
+            if hm and not ln.startswith(" "):
+                cur_name = hm.group(1)
+                continue
+            vm = re.match(r'^\s+version\s+"?([^"\s]+)"?', ln)
+            if vm and cur_name:
+                packages[cur_name] = vm.group(1)
+                cur_name = None
+
+    # 3. Python / Go / Rust / .tool-versions
+    pyproject = repo / "pyproject.toml"
+    if pyproject.is_file():
+        sources.append("pyproject.toml")
+        py_txt = _read_txt(pyproject)
+        rm = re.search(r'requires-python\s*=\s*"([^"]+)"', py_txt)
+        if rm:
+            runtimes.setdefault("python", rm.group(1))
+        for m in re.finditer(r'"([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(?:==|>=|~=)\s*([0-9][0-9A-Za-z._-]*)"', py_txt):
+            packages.setdefault(m.group(1).lower(), m.group(2))
+
+    go_mod = repo / "go.mod"
+    if go_mod.is_file():
+        sources.append("go.mod")
+        gm_txt = _read_txt(go_mod)
+        gm_v = re.search(r"^go\s+(\d+\.\d+(?:\.\d+)?)", gm_txt, re.MULTILINE)
+        if gm_v:
+            runtimes.setdefault("go", gm_v.group(1))
+        for m in re.finditer(r"^\s*(?:require\s+)?([A-Za-z0-9._/-]+)\s+(v\d+\.\d+\.\d+[^\s]*)", gm_txt, re.MULTILINE):
+            packages.setdefault(m.group(1), m.group(2))
+
+    cargo_toml = repo / "Cargo.toml"
+    if cargo_toml.is_file():
+        sources.append("Cargo.toml")
+        ct_txt = _read_txt(cargo_toml)
+        for m in re.finditer(r'^([A-Za-z0-9_-]+)\s*=\s*"([^"]+)"', ct_txt, re.MULTILINE):
+            packages.setdefault(m.group(1), m.group(2))
+
+    tool_vers = repo / ".tool-versions"
+    if tool_vers.is_file():
+        sources.append(".tool-versions")
+        for ln in _read_txt(tool_vers).splitlines():
+            s = ln.split("#", 1)[0].strip()
+            parts = s.split()
+            if len(parts) >= 2:
+                runtimes[parts[0].lower()] = parts[1]
+
+    return {"packages": packages, "runtimes": runtimes, "sources": sources}
+
+
+def match_rule_installed_deps(rule_text: str, installed_deps: Dict[str, Any]) -> Dict[str, str]:
+    """Return {pkg_or_runtime: version} for installed libraries/runtimes referenced in rule_text."""
+    pkgs: Dict[str, str] = installed_deps.get("packages") or {}
+    runtimes: Dict[str, str] = installed_deps.get("runtimes") or {}
+    if not pkgs and not runtimes:
+        return {}
+    blob = (rule_text or "").lower()
+    matched: Dict[str, str] = {}
+
+    for alias, targets in _DEP_ALIASES.items():
+        if re.search(rf"(?<![a-z0-9_]){re.escape(alias)}(?![a-z0-9_])", blob):
+            for t in targets:
+                if t in pkgs:
+                    matched[t] = pkgs[t]
+                elif t in runtimes:
+                    matched[t] = runtimes[t]
+
+    for name, ver in pkgs.items():
+        if name in matched:
+            continue
+        nl = name.lower()
+        if len(nl) < 3 and not nl.startswith("@"):
+            continue
+        if re.search(rf"(?<![a-z0-9_]){re.escape(nl)}(?![a-z0-9_])", blob):
+            matched[name] = ver
+
+    for rname, rver in runtimes.items():
+        if rname in matched:
+            continue
+        rl = rname.lower()
+        if len(rl) >= 3 and re.search(rf"(?<![a-z0-9_]){re.escape(rl)}(?![a-z0-9_])", blob):
+            matched[rname] = rver
+
+    return dict(sorted(matched.items()))
+
+
+def _read_installed_dep_doc(repo: pathlib.Path, pkg: str, max_chars: int = 1200) -> str:
+    candidates = [
+        repo / "deps" / pkg / "README.md",
+        repo / "deps" / pkg / "CHANGELOG.md",
+        repo / "node_modules" / pkg / "README.md",
+    ]
+    for c in candidates:
+        if c.is_file():
+            try:
+                return c.read_text(encoding="utf-8", errors="replace")[:max_chars]
+            except OSError:
+                continue
+    return ""
+
+
+def _verify_library_claims(
+    repo: pathlib.Path,
+    clusters: List[Dict[str, Any]],
+    installed_deps: Dict[str, Any],
+    empty_mcp_path: pathlib.Path,
+    claude_cmd: str,
+    model: Optional[str],
+    timeout: int,
+) -> float:
+    """Verify library/runtime claims in CORE_ADD and KEEP_RARE_CRITICAL clusters against installed versions."""
+    targets: List[Dict[str, Any]] = []
+    for c in clusters:
+        blob = f"{c.get('title', '')} {c.get('rule', '')} {' '.join(c.get('symbols') or [])}"
+        matched = match_rule_installed_deps(blob, installed_deps)
+        c["dep_versions_matched"] = matched
+        c.setdefault("claim_verdict", None)
+        c.setdefault("claim_reason", "")
+        if c.get("recommendation") in ("CORE_ADD", "KEEP_RARE_CRITICAL") and matched:
+            targets.append(c)
+    targets = targets[:15]
+    if not targets:
+        return 0.0
+
+    blocks: List[str] = []
+    for c in targets:
+        dep_lines = ", ".join(f"{k}=={v}" for k, v in (c.get("dep_versions_matched") or {}).items())
+        doc_snips: List[str] = []
+        for pkg in list((c.get("dep_versions_matched") or {}).keys())[:2]:
+            doc = _read_installed_dep_doc(repo, pkg, max_chars=800)
+            if doc:
+                doc_snips.append(f"  Installed `{pkg}` doc excerpt:\n  {doc[:600]}")
+        blocks.append(
+            f"- ID: {c['id']}\n"
+            f"  Agreement: {c.get('support_count', 0)}/{c.get('total_trees', 0)}\n"
+            f"  Title: {c['title']}\n"
+            f"  Rule: {c['rule']}\n"
+            f"  Installed versions at HEAD: {dep_lines}\n"
+            + ("\n".join(doc_snips) + "\n" if doc_snips else "")
+        )
+
+    prompt = (
+        "You are fact-checking repository coding rules against the EXACT installed library/runtime versions at HEAD.\n"
+        "IMPORTANT: High agreement across synthesis passes only reflects older PR comments — agreement does NOT mean "
+        "a claim about a library is still true today.\n"
+        "For each rule, reply with one verdict:\n"
+        '- "verified": the claim/rule is still true for the installed version.\n'
+        '- "outdated_claim": the claim is false, obsolete, or already fixed/supported in the installed version.\n'
+        '- "unverifiable": you cannot confirm either way without external docs.\n'
+        "Reply with ONLY a JSON array of objects:\n"
+        '[{"id": "R01", "verdict": "verified" | "outdated_claim" | "unverifiable", "reason": "<1 sentence>"}]\n\n'
+        + "\n".join(blocks)
+    )
+    proc = _run_prompt_with_provider(
+        provider="claude",
+        bin_path=claude_cmd,
+        prompt=prompt,
+        cwd=repo,
+        empty_mcp_path=empty_mcp_path,
+        model=model,
+        timeout=min(timeout, 120),
+        disable_tools=True,
+        clean_cwd=True,
+    )
+    parsed_meta = _parse_agent_output(proc.stdout)
+    cost = float(parsed_meta.get("cost_usd") or 0.0)
+    text = (parsed_meta.get("result_text") or proc.stdout or "").strip()
+    lines = text.splitlines()
+    if lines and lines[0].lstrip().startswith("```") and lines[-1].strip().startswith("```"):
+        text = "\n".join(lines[1:-1]).strip()
+    verdicts: List[Any] = []
+    try:
+        loaded = json.loads(text)
+        if isinstance(loaded, list):
+            verdicts = loaded
+    except ValueError:
+        m = re.search(r"\[[\s\S]*\]", text)
+        if m:
+            try:
+                loaded = json.loads(m.group(0))
+                if isinstance(loaded, list):
+                    verdicts = loaded
+            except ValueError:
+                verdicts = []
+
+    by_id = {c["id"]: c for c in targets}
+    for v in verdicts:
+        if not isinstance(v, dict):
+            continue
+        cid = str(v.get("id") or "").strip()
+        if cid not in by_id:
+            continue
+        raw_v = str(v.get("verdict") or "").strip().lower()
+        reason = str(v.get("reason") or "")[:240]
+        by_id[cid]["claim_reason"] = reason
+        if raw_v == "verified":
+            by_id[cid]["claim_verdict"] = "verified"
+        elif raw_v == "outdated_claim":
+            by_id[cid]["claim_verdict"] = "outdated_claim"
+            by_id[cid]["recommendation"] = "DROP_OUTDATED_CLAIM"
+        else:
+            by_id[cid]["claim_verdict"] = "unverifiable"
+    return cost
 
 
 def _norm_synth_severity(raw: Any) -> str:
@@ -5836,6 +6165,7 @@ def run_synthesize(
     model: Optional[str] = None,
     timeout: int = 180,
     check_rare: bool = True,
+    verify_claims: bool = True,
 ) -> Dict[str, Any]:
     """Run an offline multi-tree rule synthesis forest over train_digest.md (never reads holdout)."""
     digest_path = state_dir / "train_digest.md"
@@ -5845,6 +6175,10 @@ def run_synthesize(
     digest_text = digest_path.read_text(encoding="utf-8", errors="replace")[:20000]
     learnings_idx_path = state_dir / "filtered_learnings_index.md"
     learnings_text = learnings_idx_path.read_text(encoding="utf-8", errors="replace")[:8000] if learnings_idx_path.is_file() else ""
+    installed_deps = extract_installed_deps(repo)
+    dep_items: List[str] = [f"{k}=={v}" for k, v in sorted((installed_deps.get("runtimes") or {}).items())]
+    dep_items.extend(f"{k}=={v}" for k, v in sorted((installed_deps.get("packages") or {}).items())[:40])
+    deps_summary_block = ", ".join(dep_items)
     harness_files = collect_harness_files(repo)
     existing_harness_text = ""
     if harness_files:
@@ -5892,6 +6226,7 @@ def run_synthesize(
         prompt = (
             header
             + f"## Training Digest\n{digest_text}\n\n"
+            + (f"## Installed Library & Runtime Versions at HEAD\n{deps_summary_block}\n\n" if deps_summary_block else "")
             + (f"## Filtered Learnings Index\n{learnings_text}\n\n" if learnings_text else "")
             + f"## Review Comment Sample (slice {idx + 1}/{eff_trees})\n{slice_block}\n\n"
             + "Reply with ONLY a JSON array of objects:\n"
@@ -5937,7 +6272,7 @@ def run_synthesize(
     merged = merge_synthesized_rules(tree_runs, repo, tracked, sym_index)
     checker_cost = 0.0
     if check_rare:
-        checker_cost = _check_rare_critical_candidates(
+        checker_cost += _check_rare_critical_candidates(
             repo=repo,
             clusters=merged["clusters"],
             empty_mcp_path=empty_mcp_path,
@@ -5945,13 +6280,27 @@ def run_synthesize(
             model=model,
             timeout=timeout,
         )
-        merged["clusters"].sort(
-            key=lambda c: (
-                _SYNTH_REC_RANK.get(c["recommendation"], 9),
-                -c["support_count"],
-                c["title"],
-            )
+    if verify_claims:
+        checker_cost += _verify_library_claims(
+            repo=repo,
+            clusters=merged["clusters"],
+            installed_deps=installed_deps,
+            empty_mcp_path=empty_mcp_path,
+            claude_cmd=claude_cmd,
+            model=model,
+            timeout=timeout,
         )
+    else:
+        for c in merged["clusters"]:
+            blob = f"{c.get('title', '')} {c.get('rule', '')} {' '.join(c.get('symbols') or [])}"
+            c["dep_versions_matched"] = match_rule_installed_deps(blob, installed_deps)
+    merged["clusters"].sort(
+        key=lambda c: (
+            _SYNTH_REC_RANK.get(c["recommendation"], 9),
+            -c["support_count"],
+            c["title"],
+        )
+    )
 
     total_cost = checker_cost + sum(float(r["cost_usd"]) for r in tree_runs if r.get("cost_usd") is not None)
     counts = collections.Counter(c["recommendation"] for c in merged["clusters"])
@@ -5967,6 +6316,8 @@ def run_synthesize(
         "providers_used": merged["providers_used"],
         "total_cost_usd": round(total_cost, 4),
         "counts": dict(counts),
+        "installed_deps_count": len(installed_deps.get("packages") or {}) + len(installed_deps.get("runtimes") or {}),
+        "installed_deps_sources": installed_deps.get("sources") or [],
         "warnings": [state_warn] if state_warn else [],
         "shortlist_path": str(synth_dir / "shortlist.md"),
         "clusters": merged["clusters"],
@@ -6001,6 +6352,8 @@ def render_synthesis_markdown(data: Dict[str, Any]) -> str:
         rule_s = f"**{c['title']}**: {c['rule']}".replace("|", "/")[:140]
         if c.get("checker_verdict"):
             rule_s += f" *(checker: {c['checker_verdict']})*"
+        if c.get("claim_verdict"):
+            rule_s += f" *(claim: {c['claim_verdict']})*"
         lines.append(
             f"| `{c['id']}` | **{c['recommendation']}** | {agr} | {fs_s} | {c['max_severity']} | `{paths_s}` | {rule_s} |"
         )
@@ -6022,6 +6375,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         model=args.model,
         timeout=int(args.timeout),
         check_rare=bool(args.check_rare),
+        verify_claims=bool(args.verify_claims),
     )
     if args.json:
         print(json.dumps(res, indent=2))
@@ -7281,7 +7635,7 @@ def cmd_compile_rules(args: argparse.Namespace) -> int:
         empty_mcp_path.parent.mkdir(parents=True, exist_ok=True)
         empty_mcp_path.write_text(json.dumps({"mcpServers": {}}, indent=2) + "\n", encoding="utf-8")
 
-    def _llm_call(prompt: str) -> str:
+    def _llm_call(prompt: str) -> Dict[str, Any]:
         proc = _run_prompt_with_provider(
             provider="claude",
             bin_path=str(args.claude_cmd),
@@ -7290,12 +7644,19 @@ def cmd_compile_rules(args: argparse.Namespace) -> int:
             empty_mcp_path=empty_mcp_path,
             model=args.model,
             timeout=int(args.timeout),
+            disable_tools=True,
+            clean_cwd=True,
         )
         if proc.returncode != 0:
-            return ""
+            err_tail = (proc.stderr or proc.stdout or "").strip()[-240:]
+            return {"ok": False, "text": "", "error": f"claude exited {proc.returncode}: {err_tail}"}
         parsed_meta = _parse_agent_output(proc.stdout)
-        return (parsed_meta.get("result_text") or proc.stdout or "").strip()
+        text = (parsed_meta.get("result_text") or proc.stdout or "").strip()
+        if not text:
+            return {"ok": False, "text": "", "error": "claude returned empty stdout."}
+        return {"ok": True, "text": text, "error": ""}
 
+    installed_deps = extract_installed_deps(repo)
     report = repo_gym_compiler.run_compile_rules(
         repo=repo,
         state_dir=state_dir,
@@ -7311,11 +7672,15 @@ def cmd_compile_rules(args: argparse.Namespace) -> int:
         apply_verigate=not bool(args.no_verigate_apply),
         fallback_rules=bool(args.fallback_rules),
         dry_run=bool(args.dry_run),
+        installed_deps=installed_deps.get("packages"),
     )
     if args.json:
         print(json.dumps(report, indent=2))
     else:
         print(repo_gym_compiler.render_compile_rules_markdown(report))
+    entries = report.get("entries") or []
+    if entries and all(e.get("status") in ("COMPILE_ERROR", "UNREADABLE_RESPONSE") for e in entries):
+        return 1
     return 0
 
 
@@ -7637,6 +8002,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_syn.add_argument("--timeout", type=int, default=180)
     p_syn.add_argument("--check-rare", dest="check_rare", action="store_true", default=True, help="Verify rare+critical candidates against HEAD.")
     p_syn.add_argument("--no-check-rare", dest="check_rare", action="store_false")
+    p_syn.add_argument("--verify-claims", dest="verify_claims", action="store_true", default=True, help="Verify library/runtime claims against installed lockfile versions.")
+    p_syn.add_argument("--no-verify-claims", dest="verify_claims", action="store_false")
     p_syn.add_argument("--json", action="store_true")
     p_syn.add_argument("--markdown", action="store_true")
     p_syn.set_defaults(func=cmd_synthesize)

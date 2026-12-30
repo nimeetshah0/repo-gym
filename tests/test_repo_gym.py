@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.8.1", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.8.2", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -2882,6 +2882,164 @@ class TestV081BugFixes(unittest.TestCase):
             priv_files = list((state_dir / "runs").glob("*/fairness_private.json"))
             self.assertTrue(priv_files)
             self.assertIn(secret_sql, priv_files[0].read_text(encoding="utf-8"))
+
+
+class TestV082FeedbackFixes(unittest.TestCase):
+    def test_compile_rules_reports_cli_error_and_unreadable_instead_of_dropped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "lib").mkdir(parents=True)
+            (repo / "lib" / "app.ex").write_text("defmodule App do\nend\n", encoding="utf-8")
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            (state_dir / "synthesis").mkdir(parents=True, exist_ok=True)
+            (state_dir / "synthesis" / "report.json").write_text(json.dumps({
+                "clusters": [{
+                    "id": "R01",
+                    "title": "No IO.inspect",
+                    "rule": "Do not call IO.inspect.",
+                    "paths": ["lib/"],
+                    "symbols": [],
+                    "recommendation": "CORE_ADD",
+                }]
+            }), encoding="utf-8")
+
+            # 1. CLI error -> COMPILE_ERROR, exit code 1
+            cli_err = pathlib.Path(tmp) / "cli_err.py"
+            cli_err.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('auth error')\nsys.exit(1)\n", encoding="utf-8")
+            cli_err.chmod(0o755)
+            rc_err = repo_gym.main([
+                "compile-rules", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--claude-cmd", str(cli_err), "--no-verigate-apply", "--json",
+            ])
+            self.assertEqual(rc_err, 1)
+            rep_err = json.loads((state_dir / "compile_rules_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_err["entries"][0]["status"], "COMPILE_ERROR")
+            self.assertNotIn("Dropped as generic", rep_err["entries"][0]["detail"])
+            self.assertIn("auth error", rep_err["entries"][0]["detail"])
+
+            # 2. Unreadable non-JSON -> UNREADABLE_RESPONSE, exit code 1
+            cli_bad = pathlib.Path(tmp) / "cli_bad.py"
+            cli_bad.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+                "print(json.dumps({'type':'result','num_turns':1,'result':'Sorry I cannot help with that.'}))\n",
+                encoding="utf-8",
+            )
+            cli_bad.chmod(0o755)
+            rc_bad = repo_gym.main([
+                "compile-rules", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--claude-cmd", str(cli_bad), "--no-verigate-apply", "--json",
+            ])
+            self.assertEqual(rc_bad, 1)
+            rep_bad = json.loads((state_dir / "compile_rules_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_bad["entries"][0]["status"], "UNREADABLE_RESPONSE")
+            self.assertIn("Errors/Unreadable:", repo_gym.repo_gym_compiler.render_compile_rules_markdown(rep_bad))
+
+            # 3. Explicit kind=drop -> DROPPED, exit code 0
+            cli_drop = pathlib.Path(tmp) / "cli_drop.py"
+            cli_drop.write_text(
+                "#!/usr/bin/env python3\nimport json, sys\nsys.stdin.read()\n"
+                "print(json.dumps({'type':'result','num_turns':1,'result':json.dumps({'kind':'drop','title':'t','reason':'generic style'})}))\n",
+                encoding="utf-8",
+            )
+            cli_drop.chmod(0o755)
+            rc_drop = repo_gym.main([
+                "compile-rules", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--claude-cmd", str(cli_drop), "--no-verigate-apply", "--json",
+            ])
+            self.assertEqual(rc_drop, 0)
+            rep_drop = json.loads((state_dir / "compile_rules_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(rep_drop["entries"][0]["status"], "DROPPED")
+            self.assertEqual(rep_drop["entries"][0]["detail"], "generic style")
+
+    def test_extract_installed_deps_elixir_and_ts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            repo.mkdir(parents=True)
+            (repo / "mix.lock").write_text(
+                '%{\n'
+                '  "oban": {:hex, :oban, "2.19.2", "abc", [:mix], [], "hexpm", "def"},\n'
+                '  "phoenix_live_view": {:hex, :phoenix_live_view, "1.0.5", "abc", [:mix], [], "hexpm", "def"},\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (repo / "mix.exs").write_text('elixir: "~> 1.18",\n{:oban, "~> 2.15"}\n', encoding="utf-8")
+            (repo / "package.json").write_text(json.dumps({"dependencies": {"next": "^14.0.0", "zod": "^3.22.0"}}), encoding="utf-8")
+            (repo / "package-lock.json").write_text(json.dumps({
+                "packages": {
+                    "node_modules/next": {"version": "15.2.1"},
+                    "node_modules/zod": {"version": "3.24.2"},
+                }
+            }), encoding="utf-8")
+            (repo / ".tool-versions").write_text("elixir 1.18.3-otp-27\nnodejs 22.14.0\n", encoding="utf-8")
+
+            deps = repo_gym.extract_installed_deps(repo)
+            self.assertEqual(deps["packages"]["oban"], "2.19.2")
+            self.assertEqual(deps["packages"]["phoenix_live_view"], "1.0.5")
+            # Lockfile overrides package.json range
+            self.assertEqual(deps["packages"]["next"], "15.2.1")
+            self.assertEqual(deps["runtimes"]["elixir"], "1.18.3-otp-27")
+
+            matched = repo_gym.match_rule_installed_deps(
+                "Phoenix.LiveView and Oban workarounds when using Next.js server actions",
+                deps,
+            )
+            self.assertEqual(matched["oban"], "2.19.2")
+            self.assertEqual(matched["phoenix_live_view"], "1.0.5")
+            self.assertEqual(matched["next"], "15.2.1")
+
+    def test_synthesize_drops_outdated_library_claim_even_with_full_agreement(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            (repo / "lib").mkdir(parents=True)
+            (repo / "lib" / "worker.ex").write_text("defmodule App.Worker do\n  def run, do: :ok\nend\n", encoding="utf-8")
+            (repo / "mix.lock").write_text(
+                '%{"oban": {:hex, :oban, "2.19.2", "abc", [:mix], [], "hexpm", "def"}}\n',
+                encoding="utf-8",
+            )
+            _git(repo, "init")
+            _commit(repo, "init", "2026-01-01T10:00:00Z")
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "train_digest.md").write_text("# Digest\nOld note about Oban.\n", encoding="utf-8")
+
+            mock_cli = pathlib.Path(tmp) / "mock_claim.py"
+            mock_cli.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "if 'fact-checking repository coding rules' in prompt:\n"
+                "    out = [{'id':'R01','verdict':'outdated_claim','reason':'Oban 2.19.2 supports unique states natively.'}]\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps(out)}))\n"
+                "else:\n"
+                "    out = [{'title':'Oban unique states','rule':'Oban does not support unique states in workers.','paths':['lib/'],'symbols':[],'severity':'critical','evidence':'old PR'}]\n"
+                "    print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.01,'result':json.dumps(out)}))\n",
+                encoding="utf-8",
+            )
+            mock_cli.chmod(0o755)
+
+            repo_gym.main([
+                "synthesize", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--trees", "2", "--workers", "1", "--mode", "from-scratch",
+                "--no-check-rare", "--claude-cmd", str(mock_cli), "--json",
+            ])
+            srep = json.loads((state_dir / "synthesis" / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(srep["clusters"]), 1)
+            cl = srep["clusters"][0]
+            self.assertEqual(cl["dep_versions_matched"], {"oban": "2.19.2"})
+            self.assertEqual(cl["claim_verdict"], "outdated_claim")
+            self.assertEqual(cl["recommendation"], "DROP_OUTDATED_CLAIM")
+            self.assertIn("claim: outdated_claim", (state_dir / "synthesis" / "shortlist.md").read_text(encoding="utf-8"))
+
+            # compile-rules must skip DROP_OUTDATED_CLAIM clusters
+            repo_gym.main([
+                "compile-rules", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--no-llm", "--no-verigate-apply", "--json",
+            ])
+            crep = json.loads((state_dir / "compile_rules_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(crep["compiled_rules"], [])
+            self.assertEqual(crep["entries"], [])
 
 
 if __name__ == "__main__":
