@@ -30,7 +30,7 @@ import threading
 import time
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 
 _GIT_WORKTREE_LOCK = threading.Lock()
 
@@ -262,6 +262,32 @@ def resolve_state_dir(repo: pathlib.Path, state_dir: Optional[str] = None) -> pa
     return pathlib.Path(tempfile.gettempdir()) / "repo-gym" / repo_slug(repo)
 
 
+def _is_path_within(child: pathlib.Path, parent: pathlib.Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def state_dir_claude_warning(repo: pathlib.Path, state_dir: pathlib.Path) -> Optional[str]:
+    """Warn if state_dir sits inside ~/.claude or <repo>/.claude (can pollute Claude discovery/perms)."""
+    resolved = state_dir.expanduser().resolve()
+    home_claude = pathlib.Path.home().resolve() / ".claude"
+    repo_claude = repo.resolve() / ".claude"
+    if _is_path_within(resolved, home_claude):
+        return (
+            f"State dir `{resolved}` is under `{home_claude}`; Claude Code may scan or restrict files inside ~/.claude. "
+            "Use a path outside ~/.claude (e.g., default /tmp/repo-gym/... or ~/.cache/repo-gym/...)."
+        )
+    if _is_path_within(resolved, repo_claude):
+        return (
+            f"State dir `{resolved}` is under `{repo_claude}`; keep holdout/state outside the repo's .claude/ folder "
+            "(e.g., default /tmp/repo-gym/...)."
+        )
+    return None
+
+
 def run_cmd(
     args: Sequence[str],
     cwd: Optional[pathlib.Path] = None,
@@ -491,7 +517,12 @@ _TEST_DECL_LINE_RE = re.compile(r'^\s*(?:test|it|describe|context|def\s+test_|#|
 _SQL_LITERAL_RE = re.compile(r'\b(?:SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b', re.IGNORECASE)
 
 
-def sanitize_prompt(title: str, body: str, style: str = "pr") -> str:
+def sanitize_prompt(
+    title: str,
+    body: str,
+    style: str = "pr",
+    max_body_chars: Optional[int] = None,
+) -> str:
     """Build a clean task prompt from PR/commit title & body without leaking diffs or SHAs."""
     text = (body or "").strip()
     if style == "ticket":
@@ -541,8 +572,8 @@ def sanitize_prompt(title: str, body: str, style: str = "pr") -> str:
 
     clean_title = (title or "").strip()
     clean_title = re.sub(r"\s*\(#\d+\)\s*$", "", clean_title).strip()
-    max_body = 1000 if style == "ticket" else 3000
-    if len(cleaned_body) > max_body:
+    max_body = int(max_body_chars) if max_body_chars is not None else 3000
+    if max_body > 0 and len(cleaned_body) > max_body:
         cleaned_body = cleaned_body[:max_body].rstrip() + "\n...(truncated)"
 
     parts = [f"Task: {clean_title}"]
@@ -939,6 +970,8 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     tasks_tied = 0
     always_pass_tasks = 0
     always_fail_tasks = 0
+    zero_edit_tasks = 0
+    zero_edit_trials = 0
 
     b_turns: List[float] = []
     t_turns: List[float] = []
@@ -964,6 +997,8 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         t_trials = _arm_trials_list(treat_arm if treat_arm else None)
 
         for bt in b_trials:
+            if "files_edited" in bt and not bt.get("files_edited"):
+                zero_edit_trials += 1
             tm = _turn_metric(bt)
             if tm is not None:
                 b_turns.append(tm)
@@ -979,6 +1014,8 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 b_recalls.append(float(bt["file_recall"]))
 
         for tt in t_trials:
+            if "files_edited" in tt and not tt.get("files_edited"):
+                zero_edit_trials += 1
             tm = _turn_metric(tt)
             if tm is not None:
                 t_turns.append(tm)
@@ -1003,10 +1040,18 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
             task_b_rates.append(b_rate)
             task_t_rates.append(t_rate)
             task_deltas.append(delta)
+            all_no_edits = all(
+                ("files_edited" in b_trials[i] and not b_trials[i].get("files_edited"))
+                and ("files_edited" in t_trials[i] and not t_trials[i].get("files_edited"))
+                for i in range(pair_count)
+            )
             if b_rate == 1.0 and t_rate == 1.0:
                 always_pass_tasks += 1
             elif b_rate == 0.0 and t_rate == 0.0:
-                always_fail_tasks += 1
+                if all_no_edits:
+                    zero_edit_tasks += 1
+                else:
+                    always_fail_tasks += 1
             if delta > 1e-9:
                 tasks_improved += 1
             elif delta < -1e-9:
@@ -1055,7 +1100,7 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     mean_b_task_rate = round(statistics.fmean(task_b_rates), 3) if task_b_rates else 0.0
     mean_t_task_rate = round(statistics.fmean(task_t_rates), 3) if task_t_rates else 0.0
     mean_delta = (mean_t_task_rate - mean_b_task_rate) if task_deltas else 0.0
-    discriminating_tasks = max(0, len(task_deltas) - always_pass_tasks - always_fail_tasks)
+    discriminating_tasks = max(0, len(task_deltas) - always_pass_tasks - always_fail_tasks - zero_edit_tasks)
     b_ci = list(wilson_ci(baseline_trial_passes, total_paired_trials))
     t_ci = list(wilson_ci(treated_trial_passes, total_paired_trials))
 
@@ -1116,6 +1161,11 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                 f"task permutation p={task_perm_p})."
             )
 
+    if zero_edit_trials > 0:
+        notes.append(
+            f"{zero_edit_trials} trial(s) changed 0 files (possible setup, permission, or sandbox issue rather than task difficulty)."
+        )
+
     return {
         "verdict": verdict,
         "notes": notes,
@@ -1134,6 +1184,8 @@ def compute_scorecard(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         "tasks_tied": tasks_tied,
         "always_pass_tasks": always_pass_tasks,
         "always_fail_tasks": always_fail_tasks,
+        "zero_edit_tasks": zero_edit_tasks,
+        "zero_edit_trials": zero_edit_trials,
         "discriminating_tasks": discriminating_tasks,
         "mean_baseline_task_pass_rate": mean_b_task_rate,
         "mean_treated_task_pass_rate": mean_t_task_rate,
@@ -1227,12 +1279,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     source_mode = "github" if (gh_installed and gh_authed and gh_repo is not None) else "git"
     harness_files = sorted(collect_harness_files(repo).keys())
     gitignored_harness = check_gitignored_harness_paths(repo) if is_git_repo else []
+    state_warn = state_dir_claude_warning(repo, state_dir)
     hints = detect_tooling_hints(repo)
 
     payload = {
         "version": VERSION,
         "repo": str(repo),
         "state_dir": str(state_dir),
+        "state_dir_warning": state_warn,
         "python_version": sys.version.split()[0],
         "git_available": git_ok,
         "git_version": git_proc.stdout.strip() if git_ok else None,
@@ -1262,6 +1316,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  Source mode: {source_mode}")
         print(f"  Claude CLI:  {payload['claude_version'] if claude_ok else 'missing'}")
         print(f"  Harness:     {len(harness_files)} existing file(s)")
+        if state_warn:
+            print(f"  WARNING:     {state_warn}")
         if gitignored_harness:
             print(f"  WARNING:     gitignored harness path(s): {', '.join(gitignored_harness)}")
         if hints["test_hints"]:
@@ -2252,7 +2308,13 @@ def cmd_mine(args: argparse.Namespace) -> int:
     for old_patch in holdout_dir.glob("*.test.patch"):
         old_patch.unlink()
 
+    max_prompt_chars = max(200, int(getattr(args, "max_prompt_chars", 3000) or 3000))
+    state_warn = state_dir_claude_warning(repo, state_dir)
+    if state_warn and not args.json:
+        sys.stderr.write(f"warning: {state_warn}\n")
+
     sealed_tasks: List[Dict[str, Any]] = []
+    truncated_ticket_prompts = 0
     for item in holdout_raw:
         item_id = str(item["id"])
         base = item["base_commit"]
@@ -2274,8 +2336,11 @@ def cmd_mine(args: argparse.Namespace) -> int:
         leak_ngrams = sorted(extract_word_ngrams(leak_text, n=5))[:200]
 
         exist_at_base = {tf: git_file_exists_at(repo, base, tf) for tf in test_files}
-        pr_prompt = sanitize_prompt(item.get("title", ""), item.get("body", ""), style="pr")
-        ticket_prompt = sanitize_prompt(item.get("title", ""), item.get("body", ""), style="ticket")
+        pr_prompt = sanitize_prompt(item.get("title", ""), item.get("body", ""), style="pr", max_body_chars=max_prompt_chars)
+        ticket_prompt = sanitize_prompt(item.get("title", ""), item.get("body", ""), style="ticket", max_body_chars=max_prompt_chars)
+        ticket_truncated = "\n...(truncated)" in ticket_prompt
+        if ticket_truncated:
+            truncated_ticket_prompts += 1
         base_prod_chunks: List[str] = []
         for pf in prod_files[:10]:
             bp = run_cmd(["git", "show", f"{base}:{pf}"], cwd=repo)
@@ -2292,6 +2357,7 @@ def cmd_mine(args: argparse.Namespace) -> int:
             "head_commit": head,
             "prompt": pr_prompt,
             "ticket_prompt": ticket_prompt,
+            "ticket_prompt_truncated": ticket_truncated,
             "underspecified_literals": underspec,
             "prod_files": prod_files,
             "test_files": test_files,
@@ -2310,6 +2376,7 @@ def cmd_mine(args: argparse.Namespace) -> int:
         "total_mined": len(items),
         "train_count": len(train_items),
         "holdout_count": len(sealed_tasks),
+        "truncated_ticket_prompts": truncated_ticket_prompts,
         "tasks": sealed_tasks,
     }
     write_json(state_dir / "holdout.json", holdout_manifest)
@@ -2388,7 +2455,9 @@ def cmd_mine(args: argparse.Namespace) -> int:
         "total_mined": len(items),
         "train_count": len(train_items),
         "holdout_count": len(sealed_tasks),
+        "truncated_ticket_prompts": truncated_ticket_prompts,
         "cutoff_ts": cutoff_ts,
+        "warnings": [state_warn] if state_warn else [],
     }
     if learnings_result is not None and filtered_index_path is not None:
         summary["learnings_stats"] = learnings_result["stats"]
@@ -2667,7 +2736,12 @@ def audit_harness(
         if rel in backup_files and backup_files[rel] == raw:
             unchanged_files.append(rel)
 
-    # 0. Warn on gitignored harness paths
+    # 0. Warn on state_dir under ~/.claude or <repo>/.claude
+    state_warn = state_dir_claude_warning(repo, state_dir)
+    if state_warn:
+        add("WARN", "STATE_DIR_UNDER_CLAUDE", str(state_dir), state_warn)
+
+    # 0b. Warn on gitignored harness paths
     for ignored_rel in check_gitignored_harness_paths(repo):
         add(
             "WARN",
@@ -3509,14 +3583,25 @@ def render_scorecard_markdown(report: Dict[str, Any]) -> str:
     disc = sc.get("discriminating_tasks", 0)
     ap = sc.get("always_pass_tasks", 0)
     af = sc.get("always_fail_tasks", 0)
+    ze = sc.get("zero_edit_tasks", 0)
+    ze_suffix = f", {ze} zero-edit" if ze > 0 else ""
+
+    cal_sum = report.get("calibration_summary") or {}
+    cal_cost = float(cal_sum.get("cost_usd") or sc.get("calibration_cost_usd") or 0.0)
+    eval_cost = float(sc.get("eval_cost_usd") if sc.get("eval_cost_usd") is not None else sc.get("total_cost_usd", 0.0))
+    total_cost = float(sc.get("total_cost_usd", 0.0))
+    if cal_sum.get("runs", 0) > 0:
+        cost_str = f"`${total_cost:.4f}` (eval `${eval_cost:.4f}` + screening `${cal_cost:.4f}` across {cal_sum['runs']} run(s))"
+    else:
+        cost_str = f"`${total_cost:.4f}`"
 
     lines: List[str] = [
         f"### repo-gym eval Scorecard — **{sc['verdict']}**",
         "",
         f"- **Run ID:** `{report['run_id']}` | **Isolation:** `{report.get('isolation', 'archive')}` | **Trials/task:** {report.get('trials', 1)} | **Prompt:** `{report.get('prompt_style', 'pr')}`",
-        f"- **Validated F2P tasks:** {sc['validated_count']} ({disc} discriminating, {ap} always-pass, {af} always-fail; {paired_total} paired trial(s), skipped: {len(report.get('skipped', []))})",
+        f"- **Validated F2P tasks:** {sc['validated_count']} ({disc} discriminating, {ap} always-pass, {af} always-fail{ze_suffix}; {paired_total} paired trial(s), skipped: {len(report.get('skipped', []))})",
         f"- **Baseline fingerprint:** `{report['baseline_fingerprint'][:12]}` | **Treated fingerprint:** `{report['treated_fingerprint'][:12]}`",
-        f"- **Task-level permutation p-value:** `{task_p}` (trial McNemar p=`{sc['mcnemar_p']}`) | **Total cost:** `${sc.get('total_cost_usd', 0.0):.4f}`",
+        f"- **Task-level permutation p-value:** `{task_p}` (trial McNemar p=`{sc['mcnemar_p']}`) | **Total cost:** {cost_str}",
         "",
         "| Metric | Baseline | Treated | Delta |",
         "| :--- | :---: | :---: | :---: |",
@@ -3537,6 +3622,8 @@ def render_scorecard_markdown(report: Dict[str, Any]) -> str:
             lines.append(f"  - `{rname}`: {cnt} task(s)")
         if rcov.get("tasks_matching_rules", 0) == 0:
             lines.append("  - **Warning:** No evaluated task exercised the new/modified rules — this eval cannot measure them.")
+    for w_msg in report.get("warnings") or []:
+        lines.append(f"- **Warning:** {w_msg}")
     for note in sc.get("notes", []):
         lines.append(f"- Note: {note}")
 
@@ -3596,6 +3683,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
     skip_underspec = bool(getattr(args, "skip_underspecified", False))
     prefer_rule_covered = bool(getattr(args, "prefer_rule_covered", True))
     calibrate_k = max(0, int(getattr(args, "calibrate_baseline", 0) or 0))
+    fail_fast_setup = bool(getattr(args, "fail_fast_setup", True))
     run_review_after = bool(getattr(args, "blind_review", False))
 
     empty_mcp_path = state_dir / "empty_mcp.json"
@@ -3613,6 +3701,12 @@ def cmd_eval(args: argparse.Namespace) -> int:
         if not args.json:
             sys.stderr.write(msg + "\n")
             sys.stderr.flush()
+
+    eval_warnings: List[str] = []
+    state_warn = state_dir_claude_warning(repo, state_dir)
+    if state_warn:
+        eval_warnings.append(state_warn)
+        log_progress(f"warning: {state_warn}")
 
     hints = detect_tooling_hints(repo)
     if args.isolation == "archive" and (hints.get("has_test_db_risk") or workers > 1):
@@ -3693,6 +3787,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     diffs_dir.mkdir(parents=True, exist_ok=True)
     cal_diffs_dir = run_dir / "calibration_diffs"
 
+    calibration_runs = 0
+    calibration_no_edit_runs = 0
+    calibration_duration_sec = 0.0
+    calibration_cost_usd = 0.0
+    consecutive_no_edit_tasks = 0
+    stopped_early_setup = False
+
     if not validated:
         for idx, task in enumerate(all_holdout_tasks, start=1):
             if len(validated) >= args.limit:
@@ -3727,6 +3828,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 continue
             if calibrate_k > 0 and args.arms == "both" and not resume_arg:
                 cal_passes = 0
+                cal_no_edits = 0
                 for c_idx in range(1, calibrate_k + 1):
                     cal_wt = run_wt_root / f"{task['id']}-calibrate-t{c_idx}"
                     cal_res = _run_single_trial(
@@ -3757,8 +3859,41 @@ def cmd_eval(args: argparse.Namespace) -> int:
                         prompt_style=prompt_style,
                         diffs_dir=cal_diffs_dir,
                     )
+                    calibration_runs += 1
+                    calibration_duration_sec += float(cal_res.get("duration_sec") or 0.0)
+                    if cal_res.get("cost_usd") is not None:
+                        calibration_cost_usd += float(cal_res["cost_usd"])
+                    if not cal_res.get("files_edited"):
+                        cal_no_edits += 1
+                        calibration_no_edit_runs += 1
                     if cal_res.get("passed"):
                         cal_passes += 1
+                if cal_passes == 0 and cal_no_edits == calibrate_k:
+                    consecutive_no_edit_tasks += 1
+                    log_progress(
+                        f"[calibrate] Candidate {idx}: SKIPPED_SETUP_NO_EDITS "
+                        f"(0/{calibrate_k} edited files — likely setup/permission problem)"
+                    )
+                    skipped.append({
+                        "id": task["id"],
+                        "reason": "SKIPPED_SETUP_NO_EDITS",
+                        "detail": (
+                            f"Baseline edited 0 files across all {calibrate_k} calibration run(s) "
+                            "— likely a permission/sandbox/setup issue, not task difficulty."
+                        ),
+                    })
+                    if fail_fast_setup and consecutive_no_edit_tasks >= 3:
+                        stopped_early_setup = True
+                        stop_msg = (
+                            f"Stopping calibration early after {consecutive_no_edit_tasks} consecutive "
+                            "zero-edit tasks. Check --state-dir, permissions, or --setup-cmd "
+                            "(pass --no-fail-fast-setup to disable early stop)."
+                        )
+                        eval_warnings.append(stop_msg)
+                        log_progress(f"warning: {stop_msg}")
+                        break
+                    continue
+                consecutive_no_edit_tasks = 0
                 if cal_passes == calibrate_k:
                     log_progress(f"[calibrate] Candidate {idx}: SKIPPED_SATURATED_ALWAYS_PASS ({cal_passes}/{calibrate_k})")
                     skipped.append({
@@ -3894,6 +4029,19 @@ def cmd_eval(args: argparse.Namespace) -> int:
         results.append(row)
 
     scorecard = compute_scorecard(results)
+    eval_cost_usd = round(float(scorecard.get("total_cost_usd") or 0.0), 4)
+    cal_cost_rounded = round(calibration_cost_usd, 4)
+    scorecard["eval_cost_usd"] = eval_cost_usd
+    scorecard["calibration_cost_usd"] = cal_cost_rounded
+    scorecard["calibration_runs"] = calibration_runs
+    scorecard["total_cost_usd"] = round(eval_cost_usd + cal_cost_rounded, 4)
+    calibration_summary = {
+        "runs": calibration_runs,
+        "no_edit_runs": calibration_no_edit_runs,
+        "duration_sec": round(calibration_duration_sec, 1),
+        "cost_usd": cal_cost_rounded,
+        "stopped_early_setup": stopped_early_setup,
+    }
     full_report = {
         "version": VERSION,
         "run_id": run_id,
@@ -3908,6 +4056,8 @@ def cmd_eval(args: argparse.Namespace) -> int:
         "trials": num_trials,
         "prompt_style": prompt_style,
         "calibrate_baseline": calibrate_k,
+        "calibration_summary": calibration_summary,
+        "warnings": eval_warnings,
         "rule_coverage": rule_coverage,
         "diffs_dir": str(diffs_dir),
         "allowed_tools": allowed_tools,
@@ -4467,6 +4617,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mine.add_argument("--holdout-count", type=int, default=5)
     p_mine.add_argument("--max-files", type=int, default=12)
     p_mine.add_argument("--max-diff-lines", type=int, default=600)
+    p_mine.add_argument("--max-prompt-chars", type=int, default=3000, help="Maximum body length in characters for mined PR/ticket prompts (default: 3000).")
     p_mine.add_argument("--learnings-dir", default=None, help="Optional directory of markdown review-bot learnings.")
     p_mine.add_argument("--learnings-repo", default=None, help="Override target repo name(s) (comma-separated or '*').")
     p_mine.add_argument("--max-learnings", type=int, default=60, help="Max detailed learnings included in train_digest.md.")
@@ -4505,6 +4656,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_eval.add_argument("--prefer-rule-covered", dest="prefer_rule_covered", action="store_true", default=True, help="Prioritize tasks touching changed .claude/rules/ files.")
     p_eval.add_argument("--no-prefer-rule-covered", dest="prefer_rule_covered", action="store_false")
     p_eval.add_argument("--calibrate-baseline", type=int, default=0, help="Pre-screen tasks with K baseline runs and drop saturated 0/K or K/K tasks (fresh trials used for A/B).")
+    p_eval.add_argument("--fail-fast-setup", dest="fail_fast_setup", action="store_true", default=True, help="Stop calibration early after 3 consecutive zero-edit tasks.")
+    p_eval.add_argument("--no-fail-fast-setup", dest="fail_fast_setup", action="store_false")
     p_eval.add_argument("--blind-review", action="store_true", help="Run blind A/B diff review after eval finishes.")
     p_eval.add_argument("--max-turns", type=int, default=40)
     p_eval.add_argument("--timeout", type=int, default=1200, help="Fallback timeout in seconds.")

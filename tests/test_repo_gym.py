@@ -66,7 +66,7 @@ class TestManifestsAndBundle(unittest.TestCase):
             data = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(data.get("name"), "repo-gym", f"Unexpected name in {p}")
             if "version" in data:
-                self.assertEqual(data["version"], "0.5.0", f"Unexpected version in {p}")
+                self.assertEqual(data["version"], "0.5.1", f"Unexpected version in {p}")
 
         claude_plugin = json.loads((REPO_ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(claude_plugin["author"]["name"], "Nimeet Shah")
@@ -1298,6 +1298,116 @@ class TestV050Features(unittest.TestCase):
             self.assertEqual(rev["pairs_reviewed"], 1)
             self.assertEqual(rev["treated_wins"], 1)
             self.assertEqual(rev["baseline_wins"], 0)
+
+    def test_v051_zero_edit_setup_flag_and_screening_cost_included(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            state_dir = pathlib.Path(tmp) / "state"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "src").mkdir()
+            (repo / "tests").mkdir()
+            for i in range(4):
+                (repo / "src" / f"m{i}.py").write_text(f"def fn{i}():\n    return 0\n", encoding="utf-8")
+                (repo / "tests" / f"test_m{i}.py").write_text(
+                    f"import unittest\nfrom src.m{i} import fn{i}\n"
+                    f"class T{i}(unittest.TestCase):\n    def test_t(self): self.assertEqual(fn{i}(), 0)\n",
+                    encoding="utf-8",
+                )
+            _commit(repo, "base", "2026-01-01T10:00:00Z")
+
+            for i in range(4):
+                (repo / "src" / f"m{i}.py").write_text(f"def fn{i}():\n    return 1\n", encoding="utf-8")
+                (repo / "tests" / f"test_m{i}.py").write_text(
+                    f"import unittest\nfrom src.m{i} import fn{i}\n"
+                    f"class T{i}(unittest.TestCase):\n    def test_t(self): self.assertEqual(fn{i}(), 1)\n",
+                    encoding="utf-8",
+                )
+                _commit(repo, f"fix: task {i}", f"2026-01-0{i + 2}T10:00:00Z")
+
+            repo_gym.main(["snapshot", "--repo", str(repo), "--state-dir", str(state_dir)])
+            repo_gym.main([
+                "mine", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--source", "git", "--holdout-count", "4",
+            ])
+
+            # Mock claude that edits NO files and charges $0.25 per run
+            mock_claude = pathlib.Path(tmp) / "mock_claude.py"
+            mock_claude.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "sys.stdin.read()\n"
+                "print(json.dumps({'type':'result','num_turns':1,'total_cost_usd':0.25,'result':'no edits'}))\n",
+                encoding="utf-8",
+            )
+            mock_claude.chmod(0o755)
+
+            rc = repo_gym.main([
+                "eval", "--repo", str(repo), "--state-dir", str(state_dir),
+                "--test-cmd", f"{sys.executable} -m unittest {{test_files}}",
+                "--claude-cmd", str(mock_claude),
+                "--limit", "2", "--trials", "1", "--calibrate-baseline", "2", "--json",
+            ])
+            self.assertEqual(rc, 0)
+            rep = json.loads((state_dir / "runs" / "latest.json").read_text(encoding="utf-8"))
+            skipped_reasons = [s["reason"] for s in rep["skipped"]]
+            self.assertEqual(skipped_reasons, ["SKIPPED_SETUP_NO_EDITS"] * 3)
+            self.assertTrue(rep["calibration_summary"]["stopped_early_setup"])
+            self.assertEqual(rep["calibration_summary"]["runs"], 6)
+            self.assertEqual(rep["calibration_summary"]["no_edit_runs"], 6)
+            self.assertAlmostEqual(rep["scorecard"]["calibration_cost_usd"], 1.5, places=4)
+            self.assertAlmostEqual(rep["scorecard"]["total_cost_usd"], 1.5, places=4)
+            md = repo_gym.render_scorecard_markdown(rep)
+            self.assertIn("screening `$1.5000`", md)
+
+            # Scorecard should count zero-edit paired trials separately from always-fail tasks
+            sc = repo_gym.compute_scorecard([{
+                "id": "t1",
+                "baseline": {"passed": False, "trials": [{"passed": False, "files_edited": [], "duration_sec": 1.0, "cost_usd": 0.1}]},
+                "treated": {"passed": False, "trials": [{"passed": False, "files_edited": [], "duration_sec": 1.0, "cost_usd": 0.1}]},
+            }])
+            self.assertEqual(sc["zero_edit_tasks"], 1)
+            self.assertEqual(sc["zero_edit_trials"], 2)
+            self.assertEqual(sc["always_fail_tasks"], 0)
+            self.assertTrue(any("changed 0 files" in n for n in sc["notes"]))
+
+    def test_v051_state_dir_under_claude_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / "repo"
+            repo.mkdir()
+            home_claude = pathlib.Path.home() / ".claude" / "repo-gym-test-state"
+            repo_claude = repo / ".claude" / "state"
+            safe_dir = pathlib.Path(tmp) / "safe-state"
+
+            w_home = repo_gym.state_dir_claude_warning(repo, home_claude)
+            self.assertIsNotNone(w_home)
+            self.assertIn("~/.claude", w_home or "")
+
+            w_repo = repo_gym.state_dir_claude_warning(repo, repo_claude)
+            self.assertIsNotNone(w_repo)
+            self.assertIn(".claude/", w_repo or "")
+
+            self.assertIsNone(repo_gym.state_dir_claude_warning(repo, safe_dir))
+
+    def test_v051_ticket_prompt_preserves_3000_chars_requirements(self) -> None:
+        req_text = "Requirement detail sentence. " * 78  # ~2,262 chars
+        body = (
+            "## Problem\n"
+            f"{req_text}\n\n"
+            "## Changes made\n"
+            "- Edited src/billing.py to multiply by 2.\n"
+        )
+        ticket = repo_gym.sanitize_prompt("Add fee rounding", body, style="ticket")
+        self.assertNotIn("Changes made", ticket)
+        self.assertNotIn("multiply by 2", ticket)
+        self.assertNotIn("...(truncated)", ticket)
+        self.assertGreater(len(ticket), 2200)
+
+        long_body = "x" * 3500
+        truncated = repo_gym.sanitize_prompt("Long ticket", long_body, style="ticket")
+        self.assertIn("...(truncated)", truncated)
+        custom = repo_gym.sanitize_prompt("Custom limit", long_body, style="ticket", max_body_chars=4000)
+        self.assertNotIn("...(truncated)", custom)
 
 
 if __name__ == "__main__":
